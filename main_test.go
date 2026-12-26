@@ -494,8 +494,35 @@ func TestGracefulShutdown(t *testing.T) {
 func TestIPShortcut(t *testing.T) {
 	url, _ := startSite(t)
 	res, body := ask(t, "GET", url+"/ip", "", headers{"CF-Connecting-IP": "198.51.100.42"})
-	if res.StatusCode != 200 || body != "198.51.100.42\n" {
-		t.Fatalf("got %d %q", res.StatusCode, body)
+	if res.StatusCode != 200 || body != "198.51.100.42\n" || res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("got %d %q cors=%q", res.StatusCode, body, res.Header.Get("Access-Control-Allow-Origin"))
+	}
+}
+
+func TestEUI64MACExtractionAndDualStack(t *testing.T) {
+	for addr, want := range map[string]string{
+		"2001:db8::21a:2bff:fe3c:4d5e": "00:1a:2b:3c:4d:5e",
+		"fe80::a8bb:ccff:fedd:eeff":    "aa:bb:cc:dd:ee:ff",
+		"2606:4700::1":                 "",
+		"8.8.8.8":                      "",
+		"::200:ff:fe00:0":              "",
+	} {
+		if got := extractEUI64MAC(addr); got != want {
+			t.Errorf("extractEUI64MAC(%q) = %q, want %q", addr, got, want)
+		}
+	}
+
+	url, s := startSite(t)
+	s.setDualStackOrigins("https://v4.example.com/", "https://v6.example.com; bad")
+	res, body := ask(t, "GET", url+"/me", "", headers{"CF-Connecting-IP": "fe80::21a:2bff:fe3c:4d5e"})
+	if !strings.Contains(body, `"MAC via IPv6 (EUI-64)":"00:1a:2b:3c:4d:5e"`) {
+		t.Fatalf("expected EUI-64 MAC in /me: %s", body)
+	}
+	if res.Header.Get("X-V4-Origin") != "https://v4.example.com" || res.Header.Get("X-V6-Origin") != "" {
+		t.Errorf("unexpected dual-stack headers: v4=%q v6=%q", res.Header.Get("X-V4-Origin"), res.Header.Get("X-V6-Origin"))
+	}
+	if !strings.Contains(res.Header.Get("Content-Security-Policy"), "connect-src 'self' https://v4.example.com;") {
+		t.Errorf("CSP missing v4 origin: %s", res.Header.Get("Content-Security-Policy"))
 	}
 }
 

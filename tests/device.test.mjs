@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel, jsEngineName } from "../static/device.js";
-import { fastHash, OPT_IN_PROBES, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
+import { extractEui64Mac, fastHash, OPT_IN_PROBES, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
 
 const IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 
@@ -42,6 +42,14 @@ test("fastHash and math fingerprint are deterministic", () => {
   assert.match(fastHash("abc"), /^[0-9a-f]{16}$/);
   assert.match(probeMathFingerprint(), /^[0-9a-f]{12}$/);
   assert.equal(probeMathFingerprint(), probeMathFingerprint());
+});
+
+test("extractEui64Mac decodes embedded MAC from IPv6 EUI-64 addresses", () => {
+  assert.equal(extractEui64Mac("2001:db8::21a:2bff:fe3c:4d5e"), "00:1a:2b:3c:4d:5e");
+  assert.equal(extractEui64Mac("fe80::a8bb:ccff:fedd:eeff%eth0"), "aa:bb:cc:dd:ee:ff");
+  assert.equal(extractEui64Mac("2606:4700::1"), "");
+  assert.equal(extractEui64Mac("192.168.1.1"), "");
+  assert.equal(extractEui64Mac("::200:ff:fe00:0"), "");
 });
 
 test("runAllOptInProbes resolves every probe cleanly without throwing", async () => {

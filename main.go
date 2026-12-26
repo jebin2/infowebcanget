@@ -676,6 +676,23 @@ func describeIP(address string) string {
 	return version + " (public)"
 }
 
+// extractEUI64MAC returns the 48-bit MAC embedded in an RFC 4291 EUI-64 IPv6 address, if present.
+func extractEUI64MAC(address string) string {
+	ip, err := netip.ParseAddr(address)
+	if err != nil || !ip.Is6() || ip.Is4In6() {
+		return ""
+	}
+	b := ip.As16()
+	if b[11] != 0xff || b[12] != 0xfe {
+		return ""
+	}
+	mac := [6]byte{b[8] ^ 0x02, b[9], b[10], b[13], b[14], b[15]}
+	if mac == ([6]byte{}) {
+		return ""
+	}
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
+}
+
 func describeProtocol(r *http.Request) string {
 	var cf struct {
 		Scheme string `json:"scheme"`
@@ -741,6 +758,7 @@ func (s *site) visitorDetails(r *http.Request) rows {
 	for _, one := range (rows{
 		{"Your address", ip},
 		{"IP version", describeIP(ip)},
+		{"MAC via IPv6 (EUI-64)", extractEUI64MAC(ip)},
 		{"Reverse DNS", s.ptr.get(r.Context(), ip)},
 		{"ASN / Network", asn},
 		{"Country", header("CF-IPCountry", 20)},
@@ -808,6 +826,33 @@ type site struct {
 	pageTop    string
 	pageBottom string
 	taps       asset
+	v4Origin   string
+	v6Origin   string
+	cspHeader  string
+}
+
+func sanitizeOrigin(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if !strings.HasPrefix(raw, "https://") && !strings.HasPrefix(raw, "http://") {
+		return ""
+	}
+	if strings.ContainsAny(raw, " \t\r\n;'\"") {
+		return ""
+	}
+	return raw
+}
+
+func (s *site) setDualStackOrigins(v4, v6 string) {
+	s.v4Origin = sanitizeOrigin(v4)
+	s.v6Origin = sanitizeOrigin(v6)
+	connect := "'self'"
+	if s.v4Origin != "" {
+		connect += " " + s.v4Origin
+	}
+	if s.v6Origin != "" {
+		connect += " " + s.v6Origin
+	}
+	s.cspHeader = strings.Replace(csp, "connect-src 'self'", "connect-src "+connect, 1)
 }
 
 func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
@@ -826,7 +871,11 @@ func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
 	// Pages are shown at their own addresses only.
 	delete(static, "/index.html")
 	delete(static, "/taps.html")
-	return &site{newSessions(clock), newPTRCache(clock), static, top, bottom, taps}, nil
+	return &site{
+		sessions: newSessions(clock), ptr: newPTRCache(clock),
+		static: static, pageTop: top, pageBottom: bottom, taps: taps,
+		cspHeader: csp,
+	}, nil
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -834,7 +883,7 @@ func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Content-Security-Policy", csp)
+	h.Set("Content-Security-Policy", s.cspHeader)
 	h.Set("Referrer-Policy", "no-referrer")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -863,11 +912,18 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	case "/ip":
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		answerText(w, r, http.StatusOK, cleanText(visitor(r), 120)+"\n")
 		return
 	case "/me":
 		w.Header().Set("X-Server-Time", now)
 		w.Header().Set("Accept-CH", acceptCH)
+		if s.v4Origin != "" {
+			w.Header().Set("X-V4-Origin", s.v4Origin)
+		}
+		if s.v6Origin != "" {
+			w.Header().Set("X-V6-Origin", s.v6Origin)
+		}
 		if agent := r.UserAgent(); agent != "" {
 			sum := sha256.Sum256([]byte(agent))
 			w.Header().Set("X-UA-Hash", hex.EncodeToString(sum[:])[:16])
@@ -1063,6 +1119,8 @@ func runServerOnListener(ctx context.Context, ln net.Listener, handler http.Hand
 
 func main() {
 	port := flag.Int("port", 7864, "port to listen on, on this machine only")
+	v4Origin := flag.String("v4-origin", "", "optional IPv4-only origin (e.g. https://v4.example.com) for dual-stack detection")
+	v6Origin := flag.String("v6-origin", "", "optional IPv6-only origin (e.g. https://v6.example.com) for dual-stack detection")
 	flag.Parse()
 	static, err := fs.Sub(embedded, "static")
 	if err != nil {
@@ -1072,6 +1130,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	handler.setDualStackOrigins(*v4Origin, *v6Origin)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go every(ctx, time.Minute, handler.sessions.sweep, handler.ptr.sweep)

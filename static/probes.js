@@ -592,11 +592,34 @@ export async function probePermissions() {
   return parts.length ? parts.join(" · ") : null;
 }
 
-// ── WebRTC Local ICE Check (Zero External Servers!) ───────────────────────────
+// ── WebRTC Local ICE Check (Zero External Servers!) & IPv6 EUI-64 MAC Leak ────
+
+export function extractEui64Mac(ipv6) {
+  const clean = String(ipv6 || "").split("%")[0].trim().toLowerCase();
+  if (!clean.includes(":") || clean.includes(".")) return "";
+  const halves = clean.split("::");
+  if (halves.length > 2) return "";
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 1)) return "";
+  const groups = [...left, ...Array(Math.max(0, missing)).fill("0"), ...right];
+  if (groups.length !== 8) return "";
+  const bytes = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return "";
+    const val = parseInt(g, 16);
+    bytes.push((val >> 8) & 0xff, val & 0xff);
+  }
+  if (bytes[11] !== 0xff || bytes[12] !== 0xfe) return "";
+  const mac = [bytes[8] ^ 0x02, bytes[9], bytes[10], bytes[13], bytes[14], bytes[15]];
+  if (mac.every((b) => b === 0)) return "";
+  return mac.map((b) => b.toString(16).padStart(2, "0")).join(":");
+}
 
 export function probeWebRTC() {
   const PC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
-  if (!PC) return Promise.resolve("Disabled / Unsupported");
+  if (!PC) return Promise.resolve({ summary: "Disabled / Unsupported", ipv4: [], ipv6: [], mdns: [], macs: [] });
   return new Promise((resolve) => {
     let pc;
     let settled = false;
@@ -605,13 +628,35 @@ export function probeWebRTC() {
       if (settled) return;
       settled = true;
       try { pc?.close(); } catch { /* ignore */ }
-      if (!candidates.size) return resolve("Enabled (no local candidates exposed)");
-      const mdns = [...candidates].filter((c) => c.endsWith(".local"));
-      const ips = [...candidates].filter((c) => !c.endsWith(".local"));
+      if (!candidates.size) {
+        return resolve({ summary: "Enabled (no local candidates exposed)", ipv4: [], ipv6: [], mdns: [], macs: [] });
+      }
+      const mdns = [];
+      const ipv4 = [];
+      const ipv6 = [];
+      const macs = [];
+      for (const c of candidates) {
+        if (c.endsWith(".local")) {
+          mdns.push(c);
+        } else if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(c)) {
+          ipv4.push(c);
+        } else if (c.includes(":")) {
+          ipv6.push(c);
+          const mac = extractEui64Mac(c);
+          if (mac && !macs.includes(mac)) macs.push(mac);
+        }
+      }
       const parts = [];
-      if (ips.length) parts.push(`Local IP: ${ips.slice(0, 3).join(", ")}`);
+      if (ipv4.length) parts.push(`IPv4: ${ipv4.slice(0, 3).join(", ")}`);
+      if (ipv6.length) parts.push(`IPv6: ${ipv6.slice(0, 2).join(", ")}`);
       if (mdns.length) parts.push(`mDNS masked (${mdns.length})`);
-      resolve(parts.join(" · "));
+      resolve({
+        summary: parts.join(" · ") || "Enabled",
+        ipv4,
+        ipv6,
+        mdns,
+        macs,
+      });
     };
     try {
       pc = new PC({ iceServers: [] });
@@ -622,9 +667,9 @@ export function probeWebRTC() {
         if (m) candidates.add(m[1]);
       };
       pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(finish);
-      setTimeout(finish, 450);
+      setTimeout(finish, 500);
     } catch {
-      resolve("Blocked");
+      resolve({ summary: "Blocked", ipv4: [], ipv6: [], mdns: [], macs: [] });
     }
   });
 }

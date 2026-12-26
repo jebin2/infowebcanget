@@ -520,7 +520,12 @@ export function clientNetwork(extra = {}, networkMeta = {}) {
   }
   const connType = [c?.type, c?.effectiveType].filter((v) => v && v !== "unknown").join(" · ");
   const protoMap = { h3: "HTTP/3 (QUIC)", h2: "HTTP/2", "http/1.1": "HTTP/1.1", "http/1.0": "HTTP/1.0" };
+  const rtc = extra.webrtc;
+  const rtcSummary = typeof rtc === "string" ? rtc : (rtc?.summary || "");
+  const rtcMacs = rtc?.macs?.length ? rtc.macs.join(", ") : "";
   const raw = {
+    "Public IPv4": networkMeta.publicV4 || "",
+    "Public IPv6": networkMeta.publicV6 || "",
     "Online": yesNo(navigator.onLine),
     "Browser protocol": protoMap[nav?.nextHopProtocol] || nav?.nextHopProtocol || "",
     "Server latency": extra.jitter?.summary || (networkMeta.rttMs !== undefined ? `${networkMeta.rttMs} ms` : ""),
@@ -529,7 +534,8 @@ export function clientNetwork(extra = {}, networkMeta = {}) {
     "Downlink": c?.downlink ? `~${c.downlink} Mbps` : "",
     "Estimated RTT": c?.rtt ? `~${c.rtt} ms` : "",
     "Data saver": c?.saveData !== undefined ? yesNo(c.saveData) : "",
-    "WebRTC ICE": extra.webrtc || "",
+    "WebRTC ICE": rtcSummary,
+    "LAN MAC via IPv6 (EUI-64)": rtcMacs,
   };
   return Object.fromEntries(Object.entries(raw).filter(([, v]) => v));
 }

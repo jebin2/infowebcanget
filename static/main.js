@@ -1,7 +1,7 @@
 // Renders what collect.js and /me reveal progressively, supports live behavior tracking,
 // inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
 import { clientNetwork, collect, collectSlow, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
-import { createBehaviorTracker, createPressureTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, runAllOptInProbes, runOptInProbe } from "/probes.js";
+import { createBehaviorTracker, createPressureTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, probeWebRTC, runAllOptInProbes, runOptInProbe, withTimeout } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
 const oneTime = /^\/[a-z]{6}$/.test(location.pathname);
@@ -17,7 +17,9 @@ const CF_POPS = {
 const MONO_LABELS = new Set([
   "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
   "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint",
-  "Your address", "Reverse DNS", "Full description", "Approximate coordinates", "OS accent colour",
+  "Your address", "Public IPv4", "Public IPv6", "Local LAN IPv4", "Local LAN IPv6",
+  "MAC via IPv6 (EUI-64)", "LAN MAC via IPv6 (EUI-64)", "Reverse DNS",
+  "Full description", "Approximate coordinates", "OS accent colour",
 ]);
 
 let regionNames = null;
@@ -83,6 +85,7 @@ function badgeClass(label, value) {
     return value === "None detected" ? "pill pill-yes" : "pill pill-warn";
   }
   if (label === "Canvas protection" && value.includes("Noise")) return "pill pill-warn";
+  if (label === "MAC via IPv6 (EUI-64)" || label === "LAN MAC via IPv6 (EUI-64)") return "pill pill-warn";
   return "";
 }
 
@@ -236,6 +239,17 @@ function show() {
   updateChildren(byId("groups"), [...frag.childNodes]);
 }
 
+async function fetchStackIP(origin) {
+  if (!origin) return "";
+  try {
+    const res = await withTimeout(fetch(`${origin}/ip`, { mode: "cors", credentials: "omit", cache: "no-store" }), 2500);
+    if (!res?.ok) return "";
+    return (await res.text()).trim();
+  } catch {
+    return "";
+  }
+}
+
 async function askServer() {
   const t0 = performance.now();
   try {
@@ -243,6 +257,8 @@ async function askServer() {
     const rttMs = Math.max(1, Math.round(performance.now() - t0));
     const serverTime = Number(answer.headers.get("X-Server-Time"));
     const uaHash = answer.headers.get("X-UA-Hash") || "";
+    const v4Origin = answer.headers.get("X-V4-Origin") || "";
+    const v6Origin = answer.headers.get("X-V6-Origin") || "";
     networkMeta = {
       rttMs,
       clockSkewMs: Number.isFinite(serverTime) && serverTime > 0
@@ -254,6 +270,12 @@ async function askServer() {
       extra.uaHashMismatch = await verifyUaHash(uaHash);
     }
     scheduleRender();
+    if (v4Origin || v6Origin) {
+      const [v4, v6] = await Promise.all([fetchStackIP(v4Origin), fetchStackIP(v6Origin)]);
+      if (v4) networkMeta.publicV4 = v4;
+      if (v6) networkMeta.publicV6 = v6;
+      if (v4 || v6) scheduleRender();
+    }
   } catch { /* the rest of the page works without it */ }
 }
 
@@ -367,12 +389,24 @@ function applyOptInResult(kind, res) {
 }
 
 async function refreshPermissionRows() {
-  const [perms, devs] = await Promise.all([
+  const [perms, devs, rtc] = await Promise.all([
     probePermissions().catch(() => null),
     probeMediaDevices().catch(() => null),
+    withTimeout(probeWebRTC(), 800).catch(() => null),
   ]);
   if (perms) extra.permissions = perms;
   if (devs) extra.mediaDevices = devs;
+  if (rtc) {
+    extra.webrtc = rtc;
+    // Once camera/mic permission is granted, browsers lift WebRTC mDNS masking and reveal real LAN IPs.
+    const lanRows = {};
+    if (rtc.ipv4?.length) lanRows["Local LAN IPv4"] = rtc.ipv4.join(", ");
+    if (rtc.ipv6?.length) lanRows["Local LAN IPv6"] = rtc.ipv6.join(", ");
+    if (rtc.macs?.length) lanRows["LAN MAC via IPv6 (EUI-64)"] = rtc.macs.join(", ");
+    if (Object.keys(lanRows).length) {
+      extra.unlocked = { ...(extra.unlocked || {}), ...lanRows };
+    }
+  }
   scheduleRender();
 }
 
