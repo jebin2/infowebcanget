@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="See everything your browser tells a website about your device: screen, system, hardware and more. Nothing is saved.">
+<meta name="color-scheme" content="light dark">
+<title>Info Web Can Get: what your device tells a website</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/main.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="screen" id="screen" aria-hidden="true"><span id="screen-size"></span></div>
+    <div>
+      <h1 id="device">Looking at your device</h1>
+      <p id="summary">This page needs JavaScript to read your screen and browser.</p>
+      <p id="status" role="status"></p>
+      <button id="copy" type="button" hidden>Copy everything</button>
+    </div>
+  </header>
+  <div id="groups"></div>
+  <footer>
+    <p>Any website you open can read all of this without asking. This page saves none of it.
+    <a href="https://github.com/jebin2/infowebcanget">See the code</a></p>
+  </footer>
+</main>
+</body>
+</html>

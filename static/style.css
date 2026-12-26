@@ -1,0 +1,67 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f4f7f6, #101716);
+  --ink: light-dark(#14211f, #e3ecea);
+  --quiet: light-dark(#566663, #93a5a1);
+  --line: light-dark(#cfd9d6, #2a3836);
+  --accent: light-dark(#0b6e5f, #5fd0bb);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.5 system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+main {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: max(2rem, env(safe-area-inset-top)) max(1.25rem, env(safe-area-inset-right))
+    max(2rem, env(safe-area-inset-bottom)) max(1.25rem, env(safe-area-inset-left));
+}
+header { display: flex; gap: 2rem; align-items: center; margin-bottom: 2.5rem; }
+h1 { font-size: clamp(1.5rem, 5vw, 2.5rem); line-height: 1.15; margin: 0 0 .5rem; text-wrap: balance; }
+header p { margin: 0 0 .75rem; color: var(--quiet); max-width: 45ch; }
+#status { color: var(--accent); }
+#status:empty { display: none; }
+/* The visitor's own screen, drawn to its real proportions. */
+.screen {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 7rem;
+  aspect-ratio: 9 / 16;
+  border: 2px solid var(--accent);
+  border-radius: .6rem;
+  color: var(--accent);
+  font-size: .8rem;
+  text-align: center;
+  white-space: pre-line;
+  font-variant-numeric: tabular-nums;
+}
+button {
+  font: inherit;
+  color: var(--paper);
+  background: var(--accent);
+  border: 0;
+  border-radius: .4rem;
+  padding: .6rem 1rem;
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+button:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+#groups { columns: 22rem 2; column-gap: 3rem; }
+section { break-inside: avoid; margin-bottom: 2rem; }
+h2 { font-size: 1.05rem; margin: 0; padding-bottom: .4rem; border-bottom: 1px solid var(--ink); }
+dl { margin: 0; }
+dl div { display: grid; grid-template-columns: 9.5rem 1fr; gap: 1rem; padding: .4rem 0; border-bottom: 1px solid var(--line); }
+dt { color: var(--quiet); }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+footer { color: var(--quiet); }
+a { color: var(--accent); }
+@media (max-width: 30rem) {
+  header { gap: 1.25rem; }
+  .screen { width: 5rem; }
+  dl div { grid-template-columns: 7.5rem 1fr; }
+}
