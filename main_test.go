@@ -166,6 +166,98 @@ func TestLookingWithHeadDoesNotOpenACode(t *testing.T) {
 	}
 }
 
+func TestPicture(t *testing.T) {
+	url, _ := startSite(t)
+	jpeg := "\xff\xd8\xff" + strings.Repeat("x", 100000)
+	var made struct{ Code, Secret string }
+	ready := func() string {
+		_, body := ask(t, "POST", url+"/new/picture", "", nil)
+		if err := json.Unmarshal([]byte(body), &made); err != nil {
+			t.Fatal(err)
+		}
+		return url + "/" + made.Code
+	}
+	send := func(address, body string) int {
+		answer, _ := ask(t, "POST", address, body, nil)
+		return answer.StatusCode
+	}
+	address := ready()
+	if answer, page := ask(t, "GET", address, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/picture.js?v=") {
+		t.Error("the one-time address does not show the picture page")
+	}
+	for name, bad := range map[string]string{"text": "hello", "html": "<html>", "too big": "\xff\xd8\xff" + strings.Repeat("x", maxPicture)} {
+		if got := send(address, bad); got != 400 {
+			t.Errorf("%s: got %d", name, got)
+		}
+	}
+	if got := send(address, jpeg); got != 200 {
+		t.Fatalf("a good picture: got %d", got)
+	}
+	if got := send(address, jpeg); got != 404 {
+		t.Errorf("a second picture: got %d", got)
+	}
+	result := url + "/result/" + made.Code
+	if answer, _ := ask(t, "GET", result, "", headers{"X-Secret": "wrong"}); answer.StatusCode != 404 {
+		t.Error("a wrong secret worked")
+	}
+	_, body := ask(t, "GET", result+"?wait=5", "", headers{"X-Secret": made.Secret})
+	var got struct{ Picture []byte }
+	if err := json.Unmarshal([]byte(body), &got); err != nil || string(got.Picture) != jpeg {
+		t.Error("the picture did not come back as it was sent")
+	}
+	if answer, _ := ask(t, "GET", result, "", headers{"X-Secret": made.Secret}); answer.StatusCode != 404 {
+		t.Error("the picture could be read twice")
+	}
+	// Other addresses keep their small limit.
+	report, _ := newCode(t, url)
+	if got := send(url+"/"+report, jpeg); got != 400 {
+		t.Errorf("a picture sent as a report: got %d", got)
+	}
+}
+
+func TestPicturesDoNotFillTheMemory(t *testing.T) {
+	s := newSessions(time.Now)
+	for i := range maxPictures + 1 {
+		code, _, _ := s.create(fmt.Sprint(i), wantsPicture)
+		if taken := s.picture(code, []byte("x")); taken != (i < maxPictures) {
+			t.Errorf("picture %d: taken is %v", i, taken)
+		}
+	}
+}
+
+func TestKeys(t *testing.T) {
+	url, _ := startSite(t)
+	_, body := ask(t, "POST", url+"/new/keys", "", nil)
+	var made struct{ Code, Secret string }
+	if err := json.Unmarshal([]byte(body), &made); err != nil {
+		t.Fatal(err)
+	}
+	address := url + "/" + made.Code
+	if answer, page := ask(t, "GET", address, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/keys.js?v=") {
+		t.Error("the one-time address does not show the keyboard test")
+	}
+	for _, bad := range []string{"", "null", "5", "{}"} {
+		if answer, _ := ask(t, "POST", address, bad, nil); answer.StatusCode != 400 {
+			t.Errorf("%q: got %d", bad, answer.StatusCode)
+		}
+	}
+	for i := range maxEvents + 1 {
+		want := 200
+		if i == maxEvents {
+			want = 404
+		}
+		if answer, _ := ask(t, "POST", address, `"key\u001b Tab"`, nil); answer.StatusCode != want {
+			t.Fatalf("event %d: got %d", i, answer.StatusCode)
+		}
+		if i == 1 {
+			_, body := ask(t, "GET", url+"/result/"+made.Code+"?wait=5&after=1", "", headers{"X-Secret": made.Secret})
+			if want := `{"opened":true,"report":null,"events":["key Tab","key Tab"]}`; body != want {
+				t.Errorf("got %s", body)
+			}
+		}
+	}
+}
+
 func TestTaps(t *testing.T) {
 	url, _ := startSite(t)
 	_, body := ask(t, "POST", url+"/new/taps", "", nil)
@@ -524,10 +616,10 @@ func TestEUI64MACExtractionAndDualStack(t *testing.T) {
 		}
 	}
 	for host, want := range map[string]string{
-		"ec2-1-2-3-4.compute-1.amazonaws.com": "Likely hosting / VPN (via PTR)",
+		"ec2-1-2-3-4.compute-1.amazonaws.com":   "Likely hosting / VPN (via PTR)",
 		"static.1.2.3.4.clients.your-server.de": "Likely hosting / VPN (via PTR)",
-		"dns.google": "",
-		"":           "",
+		"dns.google":                            "",
+		"":                                      "",
 	} {
 		if got := classifyPTR(host); got != want {
 			t.Errorf("classifyPTR(%q) = %q, want %q", host, got, want)

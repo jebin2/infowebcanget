@@ -17,6 +17,12 @@
 //	POST /new/taps        -> the same, for a page that reports where it is tapped instead.
 //	                         Its result has "taps", a growing list, and can be read again and again.
 //
+//	POST /new/keys        -> the same, for a page with buttons that reports the keys that reach it, what gets the
+//	                         focus and what is pressed. Its result has "events", a growing list.
+//
+//	POST /new/picture     -> the same, for a page that sends one picture pasted into it.
+//	                         Its result has "picture", a JPEG or PNG in base64, and is deleted once read.
+//
 // Both are kept in memory only: reports until read, and everything for five minutes at most.
 // Visits to the front page are not kept or logged at all. The page is built into the program.
 package main
@@ -63,6 +69,9 @@ const (
 	maxPerVisitor = 20
 	maxReport     = 16384
 	maxTaps       = 100
+	maxEvents     = 200
+	maxPicture    = 1 << 20 // bytes; the page makes pictures smaller first
+	maxPictures   = 20      // held at once, so that they cannot fill the memory
 	noscriptMark  = "<!--NOSCRIPT-->"
 
 	csp = "default-src 'none'; script-src 'self'; style-src 'self'; " +
@@ -281,6 +290,8 @@ type session struct {
 	opened          bool
 	report          *report
 	taps            []*tap
+	events          []string
+	picture         []byte
 	changed         chan struct{}
 }
 
@@ -290,12 +301,17 @@ type kind int
 const (
 	wantsReport kind = iota
 	wantsTaps
+	wantsPicture
+	wantsKeys
 )
 
 type result struct {
-	Opened bool    `json:"opened"`
-	Report *report `json:"report"`
-	Taps   []*tap  `json:"taps,omitempty"`
+	Opened bool     `json:"opened"`
+	Report *report  `json:"report"`
+	Taps   []*tap   `json:"taps,omitempty"`
+	Events []string `json:"events,omitempty"`
+	// Picture becomes base64 in JSON.
+	Picture []byte `json:"picture,omitempty"`
 }
 
 // sessions holds the codes handed out in the last minutes.
@@ -389,6 +405,40 @@ func (s *sessions) report(code string, r *report) bool {
 	return true
 }
 
+func (s *sessions) event(code, text string) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	one := s.find(code)
+	if one == nil || one.kind != wantsKeys || len(one.events) >= maxEvents {
+		return false
+	}
+	one.events = append(one.events, text)
+	s.notify(one)
+	return true
+}
+
+// picture keeps the first picture only.
+func (s *sessions) picture(code string, data []byte) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	one := s.find(code)
+	if one == nil || one.kind != wantsPicture || one.picture != nil {
+		return false
+	}
+	held := 0
+	for _, other := range s.live {
+		if other.picture != nil {
+			held++
+		}
+	}
+	if held >= maxPictures {
+		return false
+	}
+	one.picture = data
+	s.notify(one)
+	return true
+}
+
 // result needs the secret, and deletes the session once it hands out the report.
 func (s *sessions) result(code, secret string) (result, bool) {
 	return s.waitResult(context.Background(), code, secret, 0, 0)
@@ -411,10 +461,12 @@ func (s *sessions) waitResult(ctx context.Context, code, secret string, wait tim
 			return result{}, false
 		}
 		ready := (one.kind == wantsReport && one.report != nil) ||
-			(one.kind == wantsTaps && len(one.taps) > after)
+			(one.kind == wantsTaps && len(one.taps) > after) ||
+			(one.kind == wantsKeys && len(one.events) > after) ||
+			(one.kind == wantsPicture && one.picture != nil)
 		if ready || wait <= 0 {
-			out := result{one.opened, one.report, slices.Clone(one.taps)}
-			if one.report != nil {
+			out := result{one.opened, one.report, slices.Clone(one.taps), slices.Clone(one.events), one.picture}
+			if one.report != nil || one.picture != nil {
 				delete(s.live, code)
 			}
 			s.lock.Unlock()
@@ -862,7 +914,7 @@ type site struct {
 	static     map[string]asset
 	pageTop    string
 	pageBottom string
-	taps       asset
+	pages      map[kind]asset // the other one-time pages
 	v4Origin   string
 	v6Origin   string
 	cspHeader  string
@@ -901,16 +953,18 @@ func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
 	if !found {
 		return nil, errors.New("index.html is missing or has no " + noscriptMark)
 	}
-	taps, found := static["/taps.html"]
-	if !found {
-		return nil, errors.New("taps.html is missing")
+	pages := map[kind]asset{}
+	for what, name := range map[kind]string{wantsTaps: "/taps.html", wantsPicture: "/picture.html", wantsKeys: "/keys.html"} {
+		if pages[what], found = static[name]; !found {
+			return nil, errors.New(name + " is missing")
+		}
+		delete(static, name)
 	}
 	// Pages are shown at their own addresses only.
 	delete(static, "/index.html")
-	delete(static, "/taps.html")
 	return &site{
 		sessions: newSessions(clock), ptr: newPTRCache(clock),
-		static: static, pageTop: top, pageBottom: bottom, taps: taps,
+		static: static, pageTop: top, pageBottom: bottom, pages: pages,
 		cspHeader: csp,
 	}, nil
 }
@@ -994,8 +1048,8 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet {
 		if what, ok := s.sessions.open(strings.TrimPrefix(address, "/")); ok {
-			if what == wantsTaps {
-				answer(w, r, http.StatusOK, s.taps.kind, s.taps.raw, s.taps.zipped)
+			if page, ok := s.pages[what]; ok {
+				answer(w, r, http.StatusOK, page.kind, page.raw, page.zipped)
 			} else {
 				s.answerPage(w, r)
 			}
@@ -1006,16 +1060,27 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *site) post(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReport))
+	code := strings.TrimPrefix(r.URL.Path, "/")
+	kind, _ := s.sessions.kindOf(code)
+	most := int64(maxReport)
+	if kind == wantsPicture {
+		most = maxPicture
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, most))
 	if err != nil {
 		answerText(w, r, http.StatusBadRequest, "bad request")
 		return
 	}
 	switch r.URL.Path {
-	case "/new", "/new/taps":
+	case "/new", "/new/taps", "/new/picture", "/new/keys":
 		what := wantsReport
-		if r.URL.Path == "/new/taps" {
+		switch r.URL.Path {
+		case "/new/taps":
 			what = wantsTaps
+		case "/new/picture":
+			what = wantsPicture
+		case "/new/keys":
+			what = wantsKeys
 		}
 		code, secret, ok := s.sessions.create(visitor(r), what)
 		if !ok {
@@ -1025,16 +1090,29 @@ func (s *site) post(w http.ResponseWriter, r *http.Request) {
 		answerJSON(w, r, rows{{"code", code}, {"secret", secret}})
 		return
 	}
-	code := strings.TrimPrefix(r.URL.Path, "/")
 	taken := false
-	if what, _ := s.sessions.kindOf(code); what == wantsTaps {
+	switch kind {
+	case wantsPicture:
+		if found := http.DetectContentType(body); found != "image/jpeg" && found != "image/png" {
+			answerText(w, r, http.StatusBadRequest, "bad picture")
+			return
+		}
+		taken = s.sessions.picture(code, body)
+	case wantsKeys:
+		var sent *string
+		if err := json.Unmarshal(body, &sent); err != nil || sent == nil {
+			answerText(w, r, http.StatusBadRequest, "bad event")
+			return
+		}
+		taken = s.sessions.event(code, cleanText(*sent, 60))
+	case wantsTaps:
 		sent, err := readTap(body)
 		if err != nil {
 			answerText(w, r, http.StatusBadRequest, "bad tap")
 			return
 		}
 		taken = s.sessions.tap(code, sent)
-	} else {
+	default:
 		sent, err := readReport(body)
 		if err != nil {
 			answerText(w, r, http.StatusBadRequest, "bad report")

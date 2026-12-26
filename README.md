@@ -33,6 +33,10 @@ A script can ask for a one-time address, open it on any device, and read back wh
 The report is kept in memory only, and deleted once read or after five minutes.
 Do not open a one-time address that a stranger sends you.
 
+Use `/new/picture` instead of `/new` for a page that takes one pasted picture, such as a screenshot.
+Use `/new/keys` for a page that reports the keys that reach it, to test a keyboard.
+For a picture, the answer has `"picture"`, in base64. It is kept in memory only too, and deleted in the same way.
+
 ## Change it
 
 - `static/collect.js`: the rows on the page. Add a line to a group to show something new.
