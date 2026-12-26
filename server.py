@@ -150,15 +150,6 @@ def parse_protocol(headers, request_version):
     return scheme or http_ver
 
 
-def header_order_fingerprint(headers):
-    """JA4H-style fingerprint of HTTP header names in the exact order sent by the client."""
-    names = [k.lower() for k in headers.keys() if not k.lower().startswith("cf-")]
-    if not names:
-        return ""
-    digest = hashlib.sha256(",".join(names).encode("ascii", "ignore")).hexdigest()[:12]
-    return f"{digest} ({len(names)} headers)"
-
-
 def render_noscript_block(details, user_agent):
     """HTML-escaped server-side fallback showing what is leaked even with JS disabled."""
     rows = dict(details)
@@ -350,7 +341,6 @@ class Handler(BaseHTTPRequestHandler):
             "TLS": tls,
             "Compression": clean_text(self.headers.get("Accept-Encoding", ""), 100),
             "Preferred languages": clean_text(self.headers.get("Accept-Language", ""), 200),
-            "Header-order hash": header_order_fingerprint(self.headers),
             "Privacy signal (HTTP)": ", ".join(privacy),
             "Client hints (HTTP)": "; ".join(hints)[:380],
             "Fetch metadata": ", ".join(fetch_parts),

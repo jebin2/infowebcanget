@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel } from "../static/device.js";
+import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel, jsEngineName } from "../static/device.js";
 import { fastHash, OPT_IN_PROBES, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
 
 const IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
@@ -10,8 +10,16 @@ test("iPhone model from the screen, in either direction", () => {
   assert.equal(iphoneModel(667, 375, 2), iphoneModel(375, 667, 2));
   assert.equal(iphoneModel(1, 2, 3), "");
   assert.match(iphoneModel(393, 852, 3, { refreshRate: 120 }), /15 Pro or 14 Pro \(120 Hz\)/);
-  assert.match(iphoneModel(393, 852, 3, { refreshRate: 60 }), /16 or 15 \(60 Hz\)/);
+  // A Pro in Low Power Mode also reports 60 Hz, so it must stay in the list.
+  assert.match(iphoneModel(393, 852, 3, { refreshRate: 60 }), /16.*15 Pro.*14 Pro/);
+  assert.match(iphoneModel(390, 844, 3, { refreshRate: 60 }), /13 Pro/);
   assert.match(iphoneModel(320, 693, 3), /Display Zoom/);
+});
+
+test("JS engine, also where Safari and Firefox have captureStackTrace", () => {
+  assert.equal(jsEngineName({ userAgent: IOS, vendor: "Apple Computer, Inc.", capturesStack: true }), "JavaScriptCore");
+  assert.equal(jsEngineName({ userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0", capturesStack: true }), "SpiderMonkey");
+  assert.equal(jsEngineName({ userAgent: "Chrome/140.0.0.0 Safari/537.36", vendor: "Google Inc.", capturesStack: true }), "V8");
 });
 
 test("aspect ratio labels", () => {

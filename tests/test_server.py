@@ -169,7 +169,6 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(me["Protocol"], "HTTPS (HTTP/1.1)")
         self.assertEqual(me["Privacy signal (HTTP)"], "Sec-GPC: 1")
         self.assertIn("Platform=", me["Client hints (HTTP)"])
-        self.assertRegex(me["Header-order hash"], r"^[0-9a-f]{12} \(\d+ headers\)$")
         self.assertNotIn("Country", json.loads(self.request("/me")[1]))
 
     def test_noscript_ssr_and_ping(self):

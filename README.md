@@ -1,14 +1,14 @@
 # Info Web Can Get
 
 [infowebcanget.voidall.com](https://infowebcanget.voidall.com) shows what your browser tells every website about your device,
-without asking permission: likely model (including ProMotion & Dynamic Island disambiguation), hardware, screen,
+without asking permission: likely model (including 120 Hz & Dynamic Island hints), hardware, screen,
 GPU & WebGPU (including 3D render hash), audio & speech, installed fonts, browser & engine, fingerprints & spoofing/lie checks,
 OS accent colour, live passive behavior, time & locale, accessibility preferences, media codecs & DRM, platform APIs,
 and server-visible HTTP telemetry (even with JavaScript disabled).
 
 Nothing is saved. There are no cookies, analytics or third-party requests, and visits are not logged by the app.
 The page makes tiny requests to its own server (`/me` and `/ping`), for the things only a server can see: your IP address,
-country, data centre, HTTP protocol, header-order fingerprint, privacy headers and Client Hints, plus measured latency,
+country, data centre, HTTP protocol, privacy headers and Client Hints, plus measured latency,
 jitter and clock skew. An optional collapsed sandbox at the bottom lets you explicitly click to test what permission-gated
 APIs expose when you click "Allow".
 

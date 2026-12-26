@@ -279,7 +279,7 @@ export function probeDomRectHash() {
   return fastHash(sig).slice(0, 12);
 }
 
-// ── Spoofing, Lie Detector, Hardened Profiles & Storage Disk Inference ────────
+// ── Spoofing, Lie Detector, Hardened Profiles ────────
 
 export function probeIntegrity(me, extra) {
   const tampered = [];
@@ -332,28 +332,11 @@ export function probeIntegrity(me, extra) {
     && !("getGamepads" in navigator);
   if (lockdownLikely) profiles.push("Safari Lockdown Mode");
 
-  // Chromium storage quota -> estimated physical disk tier OR private/incognito heuristic.
-  let storageInference = "";
-  const quota = extra.storage?.quota;
-  if (typeof quota === "number" && quota > 0 && me.engine === "Blink") {
-    if (quota < 650e6) {
-      storageInference = "Low quota (likely Private / Incognito tab)";
-    } else {
-      const estGb = quota / 0.6 / 1e9;
-      const tiers = [32, 64, 128, 256, 512, 1000, 2000, 4000, 8000];
-      const nearest = tiers.reduce((best, t) => (Math.abs(t - estGb) < Math.abs(best - estGb) ? t : best), tiers[0]);
-      storageInference = nearest >= 1000
-        ? `~${nearest / 1000} TB disk class (inferred from quota)`
-        : `~${nearest} GB disk class (inferred from quota)`;
-    }
-  }
-
   return {
     tampered,
     featureGen: features.join(", "),
     uaLies,
     profiles: profiles.join(", "),
-    storageInference,
   };
 }
 

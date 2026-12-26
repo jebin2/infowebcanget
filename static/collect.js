@@ -1,6 +1,6 @@
 // Everything the browser reveals without asking the visitor, organized in groups.
 // Rows without a value are omitted; any probe that throws is skipped safely.
-import { aspectRatioLabel, identify } from "/device.js";
+import { aspectRatioLabel, identify, jsEngineName } from "/device.js";
 import {
   computeFingerprint,
   probeAudio,
@@ -93,21 +93,13 @@ function getStatic() {
     wasm: probeWasmFeatures(),
     timerPrecision: probeTimerPrecision(),
     layout: probeLayoutMetrics(),
-    jsEngine: detectJsEngine(),
+    jsEngine: jsEngineName({
+      userAgent: navigator.userAgent, vendor: navigator.vendor,
+      capturesStack: typeof Error.captureStackTrace === "function",
+    }),
     applePay,
   };
   return staticCache;
-}
-
-function detectJsEngine() {
-  if (typeof Error.captureStackTrace === "function") return "V8";
-  if (typeof InstallTrigger !== "undefined" || (typeof navigator !== "undefined" && /Firefox/.test(navigator.userAgent))) {
-    return "SpiderMonkey";
-  }
-  if (/Apple/i.test(navigator.vendor || "") || typeof window.webkitConvertPointFromNodeToPage === "function") {
-    return "JavaScriptCore";
-  }
-  return "";
 }
 
 function formatUtcOffset(minutesWest) {
@@ -200,7 +192,7 @@ function gamepadsSummary() {
 
 const GROUPS = {
   Device: (ctx) => {
-    const { me, extra, integrity, st } = ctx;
+    const { me, extra, st } = ctx;
     const h = extra.hints;
     const mem = performance.memory;
     const arch = h?.architecture
@@ -214,7 +206,6 @@ const GROUPS = {
       ["Memory", () => navigator.deviceMemory && `${navigator.deviceMemory} GB or more`],
       ["Architecture", () => arch],
       ["JS heap limit", () => mem?.jsHeapSizeLimit && `${formatBytes(mem.jsHeapSizeLimit)} (${formatBytes(mem.usedJSHeapSize)} used)`],
-      ["Storage tier", () => integrity.storageInference],
       ["Battery", () => formatBattery(extra.battery)],
       ["Media hardware", () => extra.mediaDevices],
       ["Keyboard layout", () => extra.keyboard],

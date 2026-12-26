@@ -16,7 +16,7 @@ const CF_POPS = {
 
 const MONO_LABELS = new Set([
   "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
-  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint", "Header-order hash",
+  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint",
   "Your address", "Full description", "Approximate coordinates", "OS accent colour",
 ]);
 
@@ -35,6 +35,19 @@ function element(tag, text, ...children) {
   if (text) node.textContent = text;
   if (children.length) node.append(...children);
   return node;
+}
+
+// Makes a node's children match the new ones, touching only what differs, so that
+// selected text and half-finished clicks survive the frequent live updates.
+function updateChildren(node, next) {
+  if (node.childNodes.length !== next.length) return node.replaceChildren(...next);
+  next.forEach((child, i) => {
+    const old = node.childNodes[i];
+    if (old.isEqualNode(child)) return;
+    const sameShell = old.nodeType === Node.ELEMENT_NODE && old.cloneNode(false).isEqualNode(child.cloneNode(false));
+    if (sameShell) updateChildren(old, [...child.childNodes]);
+    else old.replaceWith(child);
+  });
 }
 
 const slug = (title) => "sec-" + title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -70,7 +83,6 @@ function badgeClass(label, value) {
     return value === "None detected" ? "pill pill-yes" : "pill pill-warn";
   }
   if (label === "Canvas protection" && value.includes("Noise")) return "pill pill-warn";
-  if (label === "Storage tier" && value.includes("Incognito")) return "pill pill-warn";
   return "";
 }
 
@@ -149,7 +161,7 @@ function show() {
     pill.className = diffList.length ? "stat-warn" : "";
     statItems.push(pill);
   }
-  stats.replaceChildren(...statItems);
+  updateChildren(stats, statItems);
 
   // Category jump pills.
   const q = filterQuery.trim().toLowerCase();
@@ -213,7 +225,7 @@ function show() {
     frag.append(sec);
   }
 
-  jumps.replaceChildren(...jumpLinks);
+  updateChildren(jumps, jumpLinks);
   jumps.hidden = jumpLinks.length < 2;
 
   if (!shownRows && q) {
@@ -221,7 +233,7 @@ function show() {
     empty.className = "empty";
     frag.append(empty);
   }
-  byId("groups").replaceChildren(frag);
+  updateChildren(byId("groups"), [...frag.childNodes]);
 }
 
 async function askServer() {

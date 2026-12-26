@@ -19,12 +19,12 @@ const IPHONES = {
   "320x693@3": "iPhone (Display Zoom: 375–393 pt class)",
 };
 
-// When refreshRate (ProMotion 120Hz vs 60Hz) is known, narrow down models that share a screen size.
-const IPHONE_PROMOTION_SPLIT = {
-  "390x844@3": { pro: "iPhone 13 Pro (120 Hz)", base: "iPhone 14, 13, 12, 12 Pro or 16e" },
-  "428x926@3": { pro: "iPhone 13 Pro Max (120 Hz)", base: "iPhone 14 Plus or 12 Pro Max" },
-  "393x852@3": { pro: "iPhone 15 Pro or 14 Pro (120 Hz)", base: "iPhone 16 or 15 (60 Hz)" },
-  "430x932@3": { pro: "iPhone 15 Pro Max or 14 Pro Max (120 Hz)", base: "iPhone 16 Plus or 15 Plus (60 Hz)" },
+// Pages drawn at 120 Hz only happen on Pro models. 60 Hz proves nothing: Low Power Mode slows Pros down too.
+const IPHONES_120HZ = {
+  "390x844@3": "iPhone 13 Pro (120 Hz)",
+  "428x926@3": "iPhone 13 Pro Max (120 Hz)",
+  "393x852@3": "iPhone 15 Pro or 14 Pro (120 Hz)",
+  "430x932@3": "iPhone 15 Pro Max or 14 Pro Max (120 Hz)",
 };
 
 // iPads also omit model names, so logical resolution + scale narrows them down.
@@ -70,12 +70,7 @@ function screenKey(width, height, scale) {
 
 export function iphoneModel(width, height, scale, { refreshRate = 0, safeAreaTop = 0 } = {}) {
   const key = screenKey(width, height, scale);
-  const split = IPHONE_PROMOTION_SPLIT[key];
-  let model = IPHONES[key] || "";
-  if (split && refreshRate) {
-    if (refreshRate >= 90) model = split.pro;
-    else if (refreshRate <= 70) model = split.base;
-  }
+  let model = (refreshRate >= 90 && IPHONES_120HZ[key]) || IPHONES[key] || "";
   if (model && safeAreaTop >= 54 && !/Dynamic Island|17|16|15|14 Pro|Air/.test(model)) {
     model += " (Dynamic Island)";
   }
@@ -107,6 +102,13 @@ export function engineName(ua) {
   if (/AppleWebKit\//.test(ua)) return "WebKit";
   if (/Gecko\/\d/.test(ua)) return "Gecko";
   return "";
+}
+
+// Safari and Firefox have Error.captureStackTrace too now, so it only means V8 once they are ruled out.
+export function jsEngineName({ userAgent = "", vendor = "", capturesStack = false }) {
+  if (/Apple/.test(vendor)) return "JavaScriptCore";
+  if (/Firefox/.test(userAgent)) return "SpiderMonkey";
+  return capturesStack ? "V8" : "";
 }
 
 export function inAppBrowser(ua) {
