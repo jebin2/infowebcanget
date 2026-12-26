@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel, jsEngineName } from "../static/device.js";
-import { extractEui64Mac, fastHash, OPT_IN_PROBES, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
+import { computeFingerprint, extractEui64Mac, fastHash, OPT_IN_PROBES, probeInjectedTools, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
 
 const IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 
@@ -50,6 +50,19 @@ test("extractEui64Mac decodes embedded MAC from IPv6 EUI-64 addresses", () => {
   assert.equal(extractEui64Mac("2606:4700::1"), "");
   assert.equal(extractEui64Mac("192.168.1.1"), "");
   assert.equal(extractEui64Mac("::200:ff:fe00:0"), "");
+});
+
+test("computeFingerprint returns stable hardwareId, exposure level and topFactors", () => {
+  const s = { width: 1440, height: 900, scale: 2 };
+  const fp1 = computeFingerprint({ webgl: { renderer: "Apple M3", renderHash: "abc123" }, audio: { hash: "aud1" }, fonts: { count: 35, hash: "fnt1" } }, s);
+  const fp2 = computeFingerprint({ webgl: { renderer: "Apple M3", renderHash: "abc123" }, audio: { hash: "aud1" }, fonts: { count: 12, hash: "different" }, canvas: { hash: "noise", randomized: true } }, s);
+  assert.match(fp1.hardwareId, /^[0-9a-f]{12}$/);
+  assert.equal(fp1.hardwareId, fp2.hardwareId); // survives canvas/font changes
+  assert.notEqual(fp1.id, fp2.id);
+  assert.ok(fp1.pct > 0 && fp1.pct <= 100);
+  assert.ok(["Low", "Moderate", "High", "Extreme"].includes(fp1.level));
+  assert.ok(fp1.topFactors.length > 0 && fp1.topFactors.length <= 3);
+  assert.equal(typeof probeInjectedTools(), "string");
 });
 
 test("runAllOptInProbes resolves every probe cleanly without throwing", async () => {

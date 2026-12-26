@@ -23,6 +23,10 @@
       <h1 id="device">Looking at your device</h1>
       <p id="summary">JavaScript is off — see below what the server still learns from your HTTP request alone.</p>
       <div class="stats" id="stats" aria-live="polite"></div>
+      <div class="exposure" id="exposure" hidden>
+        <div class="exposure-track"><div class="exposure-fill" id="exposure-fill"></div></div>
+        <span class="exposure-text" id="exposure-text"></span>
+      </div>
       <p id="status" role="status"></p>
       <div class="controls" id="controls" hidden>
         <input id="filter" type="search" placeholder="Filter signals… (press /)" aria-label="Filter signals" autocomplete="off" spellcheck="false">
@@ -88,6 +92,22 @@
       <div class="sandbox-item">
         <button type="button" class="secondary" data-optin="notifications">Notifications</button>
         <span id="optin-notifications" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="bluetooth">Nearby Bluetooth</button>
+        <span id="optin-bluetooth" class="sandbox-out">Picker (click individually)</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="usb">Connected USB</button>
+        <span id="optin-usb" class="sandbox-out">Picker (click individually)</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="hid">HID hardware</button>
+        <span id="optin-hid" class="sandbox-out">Picker (click individually)</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="screenCapture">Screen capture info</button>
+        <span id="optin-screenCapture" class="sandbox-out">Picker (click individually)</span>
       </div>
     </div>
   </details>

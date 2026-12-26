@@ -512,6 +512,28 @@ func TestEUI64MACExtractionAndDualStack(t *testing.T) {
 		}
 	}
 
+	for addr, want := range map[string]string{
+		"2606:4700:1234:5678:aaaa:bbbb:cccc:dddd": "2606:4700:1234:5678::/64",
+		"fe80::1":   "",
+		"::1":       "",
+		"8.8.8.8":   "",
+		"not-an-ip": "",
+	} {
+		if got := ipv6Prefix64(addr); got != want {
+			t.Errorf("ipv6Prefix64(%q) = %q, want %q", addr, got, want)
+		}
+	}
+	for host, want := range map[string]string{
+		"ec2-1-2-3-4.compute-1.amazonaws.com": "Likely hosting / VPN (via PTR)",
+		"static.1.2.3.4.clients.your-server.de": "Likely hosting / VPN (via PTR)",
+		"dns.google": "",
+		"":           "",
+	} {
+		if got := classifyPTR(host); got != want {
+			t.Errorf("classifyPTR(%q) = %q, want %q", host, got, want)
+		}
+	}
+
 	url, s := startSite(t)
 	s.setDualStackOrigins("https://v4.example.com/", "https://v6.example.com; bad")
 	res, body := ask(t, "GET", url+"/me", "", headers{"CF-Connecting-IP": "fe80::21a:2bff:fe3c:4d5e"})

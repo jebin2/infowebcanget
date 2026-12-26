@@ -1,6 +1,6 @@
 // Renders what collect.js and /me reveal progressively, supports live behavior tracking,
 // inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
-import { clientNetwork, collect, collectSlow, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
+import { clientNetwork, collect, collectSlow, exposureSummary, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
 import { createBehaviorTracker, createPressureTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, probeWebRTC, runAllOptInProbes, runOptInProbe, withTimeout } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
@@ -15,9 +15,9 @@ const CF_POPS = {
 };
 
 const MONO_LABELS = new Set([
-  "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
+  "Composite ID", "Hardware ID (cross-Incognito)", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
   "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint",
-  "Your address", "Public IPv4", "Public IPv6", "Local LAN IPv4", "Local LAN IPv6",
+  "Your address", "IPv6 prefix (/64)", "Public IPv4", "Public IPv6", "Local LAN IPv4", "Local LAN IPv6",
   "MAC via IPv6 (EUI-64)", "LAN MAC via IPv6 (EUI-64)", "Reverse DNS",
   "Full description", "Approximate coordinates", "OS accent colour",
 ]);
@@ -85,6 +85,9 @@ function badgeClass(label, value) {
     return value === "None detected" ? "pill pill-yes" : "pill pill-warn";
   }
   if (label === "Canvas protection" && value.includes("Noise")) return "pill pill-warn";
+  if (label === "Ad blocker" && value.startsWith("Likely")) return "pill pill-yes";
+  if (label === "Detected tools / wallets" && value !== "None detected") return "pill pill-warn";
+  if (label === "Network hint" && value) return "pill pill-warn";
   if (label === "MAC via IPv6 (EUI-64)" || label === "LAN MAC via IPv6 (EUI-64)") return "pill pill-warn";
   return "";
 }
@@ -165,6 +168,18 @@ function show() {
     statItems.push(pill);
   }
   updateChildren(stats, statItems);
+
+  // Update visual privacy exposure bar + top identifying factors.
+  const exp = exposureSummary(extra);
+  const expEl = byId("exposure");
+  if (expEl && exp.bits > 0) {
+    expEl.hidden = false;
+    const fill = byId("exposure-fill");
+    fill.style.width = `${exp.pct}%`;
+    fill.dataset.level = exp.level.toLowerCase();
+    const top = exp.topFactors.length ? ` · Top signals: ${exp.topFactors.join(", ")}` : "";
+    byId("exposure-text").textContent = `${exp.level} trackability (~${exp.bits} bits)${top}`;
+  }
 
   // Category jump pills.
   const q = filterQuery.trim().toLowerCase();
@@ -501,10 +516,12 @@ createPressureTracker((state) => {
 show();
 byId("controls").hidden = false;
 
-// Live updates when display, theme, orientation, connectivity or battery changes.
+// Live updates when display, theme, orientation, connectivity, gamepad or battery changes.
 addEventListener("resize", scheduleRender, { passive: true });
 addEventListener("online", scheduleRender);
 addEventListener("offline", scheduleRender);
+addEventListener("gamepadconnected", scheduleRender);
+addEventListener("gamepaddisconnected", scheduleRender);
 screen.orientation?.addEventListener?.("change", scheduleRender);
 navigator.connection?.addEventListener?.("change", scheduleRender);
 matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", scheduleRender);

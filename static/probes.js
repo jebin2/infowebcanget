@@ -120,6 +120,15 @@ export function probeWebGL() {
     const precision = fragHigh ? `${fragHigh.precision}-bit highp` : "";
     const software = /swiftshader|llvmpipe|softpipe|microsoft basic render|software rasterizer|mesa offscreen/i.test(renderer);
     const renderHash = renderWebGLTriangleHash(gl);
+    const extJoined = exts.join(" ");
+    const texFormats = [
+      ["S3TC", /compressed_texture_s3tc/i],
+      ["BPTC", /texture_compression_bptc/i],
+      ["RGTC", /texture_compression_rgtc/i],
+      ["ASTC", /compressed_texture_astc/i],
+      ["ETC2", /compressed_texture_etc\b/i],
+      ["PVRTC", /compressed_texture_pvrtc/i],
+    ].filter(([, re]) => re.test(extJoined)).map(([name]) => name).join(", ");
 
     const sig = [
       version, vendor, renderer, shading, maxTex,
@@ -140,6 +149,7 @@ export function probeWebGL() {
       maxAnisotropy: maxAniso ? `${maxAniso}×` : "",
       precision,
       extensions: exts.length,
+      textureFormats: texFormats,
       software,
       renderHash,
       hash: fastHash(sig),
@@ -756,14 +766,83 @@ export function probeLayoutMetrics() {
   const insets = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map((v) => Math.round(parseFloat(v) || 0));
   const baseFontSize = getComputedStyle(document.documentElement).fontSize;
   probe.remove();
+
+  // Measure collapsible mobile browser bar height (100lvh - 100svh).
+  let browserBarHeight = "";
+  if (globalThis.CSS?.supports?.("height: 100lvh") && globalThis.CSS?.supports?.("height: 100svh")) {
+    const bar = document.createElement("div");
+    bar.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;top:0;left:0;height:100lvh;max-height:none;";
+    document.body.appendChild(bar);
+    const lvh = bar.getBoundingClientRect().height;
+    bar.style.height = "100svh";
+    const svh = bar.getBoundingClientRect().height;
+    bar.remove();
+    const diff = Math.round(lvh - svh);
+    if (diff > 2 && diff < 300) browserBarHeight = `${diff} px (100lvh − 100svh)`;
+  }
+
+  let channelBits = "";
+  if (typeof matchMedia === "function") {
+    if (matchMedia("(min-color: 12)").matches) channelBits = "12-bit/channel (HDR)";
+    else if (matchMedia("(min-color: 10)").matches) channelBits = "10-bit/channel (HDR)";
+    else if (matchMedia("(min-color: 8)").matches) channelBits = "8-bit/channel";
+  }
+
   const hasInset = insets.some((n) => n > 0);
   const topHint = insets[0] >= 54 ? " (Dynamic Island)" : insets[0] >= 40 ? " (Notch)" : "";
   return {
     scrollbarWidth: scrollbarWidth ? `${scrollbarWidth} px (classic)` : "0 px (overlay)",
     safeAreaTop: insets[0],
     safeAreaInsets: hasInset ? `top ${insets[0]}, right ${insets[1]}, bottom ${insets[2]}, left ${insets[3]} px${topHint}` : "",
+    browserBarHeight,
+    channelBits,
     baseFontSize,
   };
+}
+
+// ── Cosmetic Ad-Blocker & Injected Extensions / Crypto Wallets / DevTools ─────
+
+export function probeAdBlocker() {
+  if (!document.body) return "";
+  const bait = document.createElement("div");
+  bait.className = "adsbox ad-banner ad-slot pub_300x250 sponsored-ad";
+  bait.setAttribute("aria-hidden", "true");
+  bait.style.cssText = "position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;pointer-events:none;";
+  document.body.appendChild(bait);
+  const cs = getComputedStyle(bait);
+  const blocked = bait.offsetHeight === 0 || cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0";
+  bait.remove();
+  return blocked ? "Likely active (cosmetic filter hid bait)" : "Not detected";
+}
+
+export function probeInjectedTools() {
+  const found = [];
+  const w = globalThis;
+  try {
+    if (w.ethereum) {
+      const wallets = [
+        w.ethereum.isMetaMask && "MetaMask",
+        w.ethereum.isRabby && "Rabby",
+        w.ethereum.isCoinbaseWallet && "Coinbase Wallet",
+        w.ethereum.isBraveWallet && "Brave Wallet",
+      ].filter(Boolean);
+      found.push(wallets.length ? `Web3 (${wallets.join("/")})` : "Web3 / Ethereum wallet");
+    }
+  } catch { /* skip */ }
+  if ("solana" in w) found.push("Solana / Phantom wallet");
+  if ("keplr" in w) found.push("Keplr wallet");
+  if ("tronWeb" in w) found.push("TronLink wallet");
+  if ("__REACT_DEVTOOLS_GLOBAL_HOOK__" in w) found.push("React DevTools");
+  if ("__VUE_DEVTOOLS_GLOBAL_HOOK__" in w) found.push("Vue DevTools");
+  if ("__REDUX_DEVTOOLS_EXTENSION__" in w) found.push("Redux DevTools");
+  if ("__APOLLO_DEVTOOLS_GLOBAL_HOOK__" in w) found.push("Apollo DevTools");
+  if (w.document?.documentElement?.hasAttribute?.("data-gr-ext-installed") || "grammarly" in w) {
+    found.push("Grammarly");
+  }
+  if ("Cypress" in w || "__playwright" in w || "callPhantom" in w || "_selenium" in w) {
+    found.push("Test automation hook");
+  }
+  return found.length ? found.join(", ") : "None detected";
 }
 
 export async function probeWebXR() {
@@ -828,7 +907,13 @@ export function createBehaviorTracker(onUpdate) {
     stylus: "",
     scrollStyle: "",
     typingCadence: "",
+    selection: "",
+    lastPaste: "",
+    dragOver: "",
+    exitIntent: "",
+    printAttempt: "",
     tabSwitches: 0,
+    lastAwaySec: 0,
     focusLosses: 0,
   };
   const ptrDeltas = [];
@@ -836,6 +921,7 @@ export function createBehaviorTracker(onUpdate) {
   let lastEmit = 0;
   let clicks = 0;
   let later = 0;
+  let hiddenAt = 0;
   const keyDownAt = new Map();
   const dwells = [];
   const flights = [];
@@ -940,9 +1026,68 @@ export function createBehaviorTracker(onUpdate) {
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      hiddenAt = performance.now();
       state.tabSwitches++;
       notify(true);
+    } else if (hiddenAt > 0) {
+      state.lastAwaySec = Math.max(1, Math.round((performance.now() - hiddenAt) / 1000));
+      hiddenAt = 0;
+      notify(true);
     }
+  });
+
+  document.addEventListener("selectionchange", () => {
+    const sel = String(window.getSelection?.() || "").trim();
+    if (sel) {
+      state.selection = `${sel.length} chars: "${sel.slice(0, 48)}${sel.length > 48 ? "…" : ""}"`;
+      notify();
+    }
+  });
+
+  document.addEventListener("copy", () => {
+    const sel = String(window.getSelection?.() || "").trim();
+    if (sel) {
+      state.selection = `Copied ${sel.length} chars: "${sel.slice(0, 48)}${sel.length > 48 ? "…" : ""}"`;
+      notify(true);
+    }
+  });
+
+  // Pressing Ctrl+V / Cmd+V anywhere lets websites read pasted text or file metadata with ZERO permission.
+  document.addEventListener("paste", (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = dt.files ? [...dt.files] : [];
+    if (files.length) {
+      state.lastPaste = `${files.length} file(s): ${files.slice(0, 3).map((f) => `${f.name || "unnamed"} (${f.type || "unknown"}, ${Math.round(f.size / 1024)} KB)`).join(", ")}`;
+    } else {
+      const text = dt.getData("text/plain") || "";
+      state.lastPaste = text
+        ? `${text.length} chars (no prompt!): "${text.slice(0, 60)}${text.length > 60 ? "…" : ""}"`
+        : `Types: ${[...(dt.types || [])].join(", ") || "empty"}`;
+    }
+    notify(true);
+  });
+
+  // Even hovering a dragged file over the page exposes count & MIME types before dropping.
+  addEventListener("dragenter", (e) => {
+    const items = e.dataTransfer?.items ? [...e.dataTransfer.items] : [];
+    if (!items.length) return;
+    const types = items.map((it) => it.type || it.kind).slice(0, 4).join(", ");
+    state.dragOver = `${items.length} item(s) dragged over page (${types})`;
+    notify(true);
+  }, { passive: true });
+
+  document.addEventListener("mouseleave", (e) => {
+    const edge = e.clientY <= 0 ? "Top edge (tabs / address bar)"
+      : e.clientY >= innerHeight ? "Bottom edge"
+        : e.clientX <= 0 ? "Left edge" : "Right edge";
+    state.exitIntent = `Exited via ${edge}`;
+    notify(true);
+  });
+
+  addEventListener("beforeprint", () => {
+    state.printAttempt = `Print / Save-PDF triggered at ${new Date().toLocaleTimeString()}`;
+    notify(true);
   });
 
   addEventListener("blur", () => {
@@ -1102,6 +1247,58 @@ export async function runOptInProbe(kind) {
     };
   }
 
+  if (kind === "bluetooth") {
+    if (!navigator.bluetooth?.requestDevice) {
+      return { ok: false, text: "Web Bluetooth not supported here (Chromium desktop/Android only)." };
+    }
+    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true });
+    const text = `${dev.name || "Unnamed device"} (id: ${dev.id})`;
+    return { ok: true, text, rows: { "Bluetooth device": text } };
+  }
+
+  if (kind === "usb") {
+    if (!navigator.usb?.requestDevice) {
+      return { ok: false, text: "WebUSB not supported here (Chromium only)." };
+    }
+    const dev = await navigator.usb.requestDevice({ filters: [] });
+    const vid = dev.vendorId.toString(16).padStart(4, "0");
+    const pid = dev.productId.toString(16).padStart(4, "0");
+    const name = [dev.manufacturerName, dev.productName].filter(Boolean).join(" ") || "USB device";
+    const text = `${name} (VID:PID ${vid}:${pid}${dev.serialNumber ? `, S/N ${dev.serialNumber}` : ""})`;
+    return { ok: true, text, rows: { "USB device": text } };
+  }
+
+  if (kind === "hid") {
+    if (!navigator.hid?.requestDevice) {
+      return { ok: false, text: "WebHID not supported here (Chromium desktop only)." };
+    }
+    const devs = await navigator.hid.requestDevice({ filters: [] });
+    if (!devs.length) return { ok: false, text: "No HID device selected." };
+    const text = devs.map((d) => `${d.productName || "HID device"} (${d.vendorId.toString(16).padStart(4, "0")}:${d.productId.toString(16).padStart(4, "0")})`).join(" · ");
+    return { ok: true, text, rows: { "HID hardware": text } };
+  }
+
+  if (kind === "screenCapture") {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      return { ok: false, text: "Screen Capture API unavailable here." };
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    try {
+      const track = stream.getVideoTracks()[0];
+      const st = track?.getSettings?.() || {};
+      const spec = [
+        st.displaySurface,
+        st.width && st.height && `${st.width}×${st.height}`,
+        st.frameRate && `${Math.round(st.frameRate)} fps`,
+        st.cursor && `cursor: ${st.cursor}`,
+      ].filter(Boolean).join(", ");
+      const text = `${track?.label || "Screen"}${spec ? ` (${spec})` : ""}`;
+      return { ok: true, text, rows: { "Captured screen": text } };
+    } finally {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+  }
+
   return { ok: false, text: "Unknown probe." };
 }
 
@@ -1147,6 +1344,7 @@ export function probeMathFingerprint() {
 
 export function computeFingerprint(extra, screenNums) {
   const mathHash = probeMathFingerprint();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
   const parts = [
     extra.canvas?.hash,
     extra.webgl?.hash,
@@ -1157,27 +1355,48 @@ export function computeFingerprint(extra, screenNums) {
     mathHash,
     `${screenNums.width}x${screenNums.height}@${screenNums.scale}`,
     `${navigator.hardwareConcurrency || ""}/${navigator.deviceMemory || ""}`,
-    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    tz,
     navigator.platform || "",
     (navigator.languages || [navigator.language]).join(","),
   ];
   const id = fastHash(parts.join("::")).slice(0, 12);
 
+  // Built strictly from hardware/OS signals that survive Incognito/Private mode and cookie clearing.
+  const hwParts = [
+    extra.webgl?.renderer || "",
+    extra.webgl?.renderHash || "",
+    extra.audio?.hash || "",
+    mathHash,
+    `${screenNums.width}x${screenNums.height}@${screenNums.scale}`,
+    String(navigator.hardwareConcurrency || ""),
+    tz,
+  ];
+  const hardwareId = fastHash(hwParts.join("|")).slice(0, 12);
+
+  const factors = [];
   let bits = 0;
-  if (navigator.userAgent) bits += 7;
-  if (screenNums.width && screenNums.height) bits += 4.5;
-  if (navigator.hardwareConcurrency) bits += 2;
-  if (navigator.deviceMemory) bits += 1.5;
-  if (Intl.DateTimeFormat().resolvedOptions().timeZone) bits += 3;
-  if (extra.webgl?.renderer) bits += 6;
-  if (extra.webgl?.renderHash) bits += 2;
-  if (extra.canvas?.hash && !extra.canvas?.randomized) bits += 5.5;
-  if (extra.audio?.hash) bits += 3.5;
-  if (extra.fonts?.count > 5) bits += 4.5;
-  if (extra.speech?.count > 0) bits += 2.5;
-  if (extra.hints?.model) bits += 3;
-  if (extra.sysColors?.accent) bits += 1.5;
+  const add = (weight, label) => {
+    bits += weight;
+    if (label) factors.push([weight, label]);
+  };
+  if (navigator.userAgent) add(7, "User-Agent");
+  if (extra.webgl?.renderer) add(6, "GPU renderer");
+  if (extra.canvas?.hash && !extra.canvas?.randomized) add(5.5, "Canvas 2D");
+  if (extra.fonts?.count > 5) add(4.5, `${extra.fonts.count} fonts`);
+  if (screenNums.width && screenNums.height) add(4.5, "Screen geometry");
+  if (extra.audio?.hash) add(3.5, "Audio stack");
+  if (tz) add(3, "Time zone");
+  if (extra.hints?.model) add(3, "Device model");
+  if (extra.speech?.count > 0) add(2.5, `${extra.speech.count} voices`);
+  if (navigator.hardwareConcurrency) add(2, "CPU cores");
+  if (extra.webgl?.renderHash) add(2, "3D WebGL render");
+  if (navigator.deviceMemory) add(1.5, "Memory");
+  if (extra.sysColors?.accent) add(1.5, "OS accent colour");
   bits = Math.round(bits * 10) / 10;
 
-  return { id, bits, mathHash };
+  const pct = Math.min(100, Math.round((bits / 42) * 100));
+  const level = bits >= 34 ? "Extreme" : bits >= 26 ? "High" : bits >= 18 ? "Moderate" : "Low";
+  const topFactors = factors.sort((a, b) => b[0] - a[0]).slice(0, 3).map(([, name]) => name);
+
+  return { id, hardwareId, bits, pct, level, topFactors, mathHash };
 }

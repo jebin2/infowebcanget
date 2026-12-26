@@ -120,6 +120,10 @@ install_service() {
     done
     printf 'NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=tmpfs\nBindReadOnlyPaths=%s\n' "$workdir"
     printf 'PrivateTmp=yes\nPrivateDevices=yes\nMemoryMax=150M\nTasksMax=100\n'
+    printf 'CapabilityBoundingSet=\nRestrictAddressFamilies=AF_INET AF_INET6\n'
+    printf 'SystemCallFilter=@system-service\nSystemCallArchitectures=native\n'
+    printf 'MemoryDenyWriteExecute=yes\nLockPersonality=yes\nProtectKernelTunables=yes\n'
+    printf 'ProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictNamespaces=yes\nRestrictRealtime=yes\n'
     printf 'ExecStart=%s\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n' "$*"
   } | sudo install -m 600 /dev/stdin "$unit"
   sudo systemctl daemon-reload

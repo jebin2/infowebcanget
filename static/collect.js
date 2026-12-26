@@ -3,12 +3,14 @@
 import { aspectRatioLabel, identify, jsEngineName } from "/device.js";
 import {
   computeFingerprint,
+  probeAdBlocker,
   probeAudio,
   probeCanvas,
   probeCpuTier,
   probeDomRectHash,
   probeEmojiMetrics,
   probeFonts,
+  probeInjectedTools,
   probeIntegrity,
   probeKeyboardLayout,
   probeLatencyJitter,
@@ -87,6 +89,15 @@ function getStatic() {
     }
   } catch { /* skip */ }
 
+  let autoplay = "";
+  try {
+    if (typeof navigator.getAutoplayPolicy === "function") {
+      const m = navigator.getAutoplayPolicy("mediaelement");
+      const a = navigator.getAutoplayPolicy("audiocontext");
+      autoplay = m === a ? m : `media: ${m}, audio: ${a}`;
+    }
+  } catch { /* skip */ }
+
   staticCache = {
     videoCodecs: vCodecs.join(", "),
     audioCodecs: aCodecs.join(", "),
@@ -94,6 +105,9 @@ function getStatic() {
     wasm: probeWasmFeatures(),
     timerPrecision: probeTimerPrecision(),
     layout: probeLayoutMetrics(),
+    adBlocker: probeAdBlocker(),
+    injectedTools: probeInjectedTools(),
+    autoplay,
     jsEngine: jsEngineName({
       userAgent: navigator.userAgent, vendor: navigator.vendor,
       capturesStack: typeof Error.captureStackTrace === "function",
@@ -157,6 +171,10 @@ export function screenNumbers() {
   };
 }
 
+export function exposureSummary(extra = {}) {
+  return computeFingerprint(extra, screenNumbers());
+}
+
 export function whoAmI(extra = {}, s = screenNumbers(), st = getStatic()) {
   return identify({
     userAgent: navigator.userAgent,
@@ -188,7 +206,7 @@ function gamepadsSummary() {
   if (!pads) return "";
   const active = Array.from(pads).filter(Boolean);
   if (!active.length) return "";
-  return `${active.length} (${active.map((p) => p.id.slice(0, 32)).join(", ")})`;
+  return `${active.length} (${active.map((p) => `${p.id.slice(0, 36)} [${p.buttons?.length || 0}btn/${p.axes?.length || 0}ax]`).join(", ")})`;
 }
 
 const GROUPS = {
@@ -241,10 +259,17 @@ const GROUPS = {
       ["Multi-monitor", () => typeof screen.isExtended === "boolean" ? yesNo(screen.isExtended) : ""],
       ["Orientation", () => orient],
       ["Refresh rate", () => extra.refreshRate && `About ${extra.refreshRate} Hz`],
-      ["Colour depth", () => `${screen.colorDepth} bit${screen.pixelDepth && screen.pixelDepth !== screen.colorDepth ? ` (pixel ${screen.pixelDepth} bit)` : ""}`],
+      ["Colour depth", () => `${screen.colorDepth} bit${st.layout.channelBits ? ` · ${st.layout.channelBits}` : ""}${screen.pixelDepth && screen.pixelDepth !== screen.colorDepth ? ` (pixel ${screen.pixelDepth} bit)` : ""}`],
       ["Colour range", () => ({ rec2020: "Rec. 2020", p3: "Display P3", srgb: "sRGB" })[firstMatch("color-gamut", ["rec2020", "p3", "srgb"])]],
-      ["HDR", () => yesNo(matches("(dynamic-range: high)"))],
+      ["HDR", () => {
+        const ui = matches("(dynamic-range: high)");
+        const vid = matches("(video-dynamic-range: high)");
+        if (ui && vid) return "Yes (UI + Video)";
+        if (vid) return "Video only";
+        return yesNo(ui);
+      }],
       ["Display mode", () => displayMode],
+      ["Browser bar height", () => st.layout.browserBarHeight],
       ["Safe-area insets", () => st.layout.safeAreaInsets],
     ];
   },
@@ -262,6 +287,7 @@ const GROUPS = {
       ["Anti-aliasing", () => gl?.maxSamples],
       ["Anisotropic filter", () => gl?.maxAnisotropy],
       ["WebGL extensions", () => (gl?.extensions ? `${gl.extensions} supported` : "")],
+      ["Texture formats", () => gl?.textureFormats],
       ["Shader precision", () => gl?.precision],
       ["3D render hash", () => gl?.renderHash],
       ["Software renderer", () => gl ? yesNo(gl.software) : ""],
@@ -275,6 +301,7 @@ const GROUPS = {
       ["Max channels", () => (a?.maxChannels ? `${a.maxChannels} ch` : "")],
       ["Base latency", () => a?.baseLatencyMs !== undefined && `${a.baseLatencyMs} ms${a.outputLatencyMs ? ` (output ${a.outputLatencyMs} ms)` : ""}`],
       ["Audio fingerprint", () => a?.hash],
+      ["Autoplay policy", () => ctx.st.autoplay],
       ["Speech voices", () => ctx.extra.speech?.summary],
     ];
   },
@@ -308,10 +335,11 @@ const GROUPS = {
   },
 
   "Privacy & Fingerprint": (ctx) => {
-    const { extra, fp, integrity, networkMeta, net } = ctx;
+    const { extra, fp, st, integrity, networkMeta, net } = ctx;
     return [
       ["Composite ID", () => fp?.id && `#${fp.id}`],
-      ["Estimated entropy", () => fp?.bits && `~${fp.bits} bits (1 in ${Math.round(2 ** Math.min(fp.bits, 30)).toLocaleString()}+)`],
+      ["Hardware ID (cross-Incognito)", () => fp?.hardwareId && `#${fp.hardwareId}`],
+      ["Estimated entropy", () => fp?.bits && `~${fp.bits} bits · ${fp.level} (1 in ${Math.round(2 ** Math.min(fp.bits, 30)).toLocaleString()}+)`],
       ["Canvas hash", () => extra.canvas?.hash],
       ["Canvas protection", () => extra.canvas ? (extra.canvas.randomized ? "Noise / spoofing active" : "None (deterministic)") : ""],
       ["WebGL hash", () => extra.webgl?.hash],
@@ -321,6 +349,8 @@ const GROUPS = {
       ["Emoji OS version", () => extra.emoji && `${extra.emoji.generation} (${extra.emoji.hash})`],
       ["Math / libm hash", () => fp?.mathHash],
       ["OS accent colour", () => extra.sysColors?.summary],
+      ["Ad blocker", () => st.adBlocker],
+      ["Detected tools / wallets", () => st.injectedTools],
       ["Hardened profile", () => integrity.profiles],
       ["Tampered APIs", () => integrity.tampered.length ? integrity.tampered.join(", ") : "None detected"],
       ["Global Privacy Control", () => yesNo(Boolean(navigator.globalPrivacyControl))],
@@ -351,7 +381,12 @@ const GROUPS = {
       ["Stylus", () => b.stylus],
       ["Scroll signature", () => b.scrollStyle || "Scroll to detect wheel vs trackpad"],
       ["Typing cadence", () => b.typingCadence || "Type in filter to sample timing"],
-      ["Tab switches", () => b.tabSwitches > 0 ? `${b.tabSwitches} hidden` : "0 (still active)"],
+      ["Highlighted / copied", () => b.selection || "Highlight or copy any text"],
+      ["Last paste (no prompt)", () => b.lastPaste || "Press Ctrl+V / Cmd+V anywhere"],
+      ["File drag-over", () => b.dragOver],
+      ["Exit intent", () => b.exitIntent],
+      ["Print attempt", () => b.printAttempt],
+      ["Tab switches", () => b.tabSwitches > 0 ? `${b.tabSwitches} hidden${b.lastAwaySec ? ` (last away ${b.lastAwaySec}s)` : ""}` : "0 (still active)"],
       ["Focus losses", () => b.focusLosses > 0 ? `${b.focusLosses}` : "0"],
     ];
   },

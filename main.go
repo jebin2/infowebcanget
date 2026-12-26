@@ -693,6 +693,40 @@ func extractEUI64MAC(address string) string {
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
 }
 
+// ipv6Prefix64 returns the /64 network prefix for a public/ULA IPv6 address (which identifies
+// a home router or ISP line even when the lower 64 bits are randomized for privacy).
+func ipv6Prefix64(address string) string {
+	ip, err := netip.ParseAddr(address)
+	if err != nil || !ip.Is6() || ip.Is4In6() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return ""
+	}
+	p, err := ip.Prefix(64)
+	if err != nil {
+		return ""
+	}
+	return p.Masked().String()
+}
+
+var hostingPTRPatterns = []string{
+	"amazonaws.com", "googleusercontent.com", "bc.googleusercontent.com", "azure.com",
+	"cloudapp.", "digitalocean", "hetzner", "your-server.de", "ovh.net", "ovh.ca",
+	"linode", "vultr", "contaboserver", "oraclecloud", "cloudflare",
+	"mullvad", "nordvpn", "protonvpn", "surfshark", "expressvpn", "tor-exit", "exit.tor",
+}
+
+func classifyPTR(host string) string {
+	lower := strings.ToLower(host)
+	if lower == "" {
+		return ""
+	}
+	for _, pat := range hostingPTRPatterns {
+		if strings.Contains(lower, pat) {
+			return "Likely hosting / VPN (via PTR)"
+		}
+	}
+	return ""
+}
+
 func describeProtocol(r *http.Request) string {
 	var cf struct {
 		Scheme string `json:"scheme"`
@@ -754,12 +788,15 @@ func (s *site) visitorDetails(r *http.Request) rows {
 		}
 	}
 
+	ptrHost := s.ptr.get(r.Context(), ip)
 	found := rows{}
 	for _, one := range (rows{
 		{"Your address", ip},
 		{"IP version", describeIP(ip)},
+		{"IPv6 prefix (/64)", ipv6Prefix64(ip)},
 		{"MAC via IPv6 (EUI-64)", extractEUI64MAC(ip)},
-		{"Reverse DNS", s.ptr.get(r.Context(), ip)},
+		{"Reverse DNS", ptrHost},
+		{"Network hint", classifyPTR(ptrHost)},
 		{"ASN / Network", asn},
 		{"Country", header("CF-IPCountry", 20)},
 		{"Continent", header("CF-IPContinent", 20)},
