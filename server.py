@@ -221,7 +221,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=head_only)
         if path in STATIC:
-            return self.answer_asset(STATIC[path], cache="public, max-age=3600, must-revalidate", head_only=head_only)
+            # Kept by the browser but checked on every visit, so a deploy never mixes old and new files.
+            return self.answer_asset(STATIC[path], cache="no-cache", head_only=head_only)
         if path == "/me":
             extra = {"X-Server-Time": str(int(time.time() * 1000)), "Accept-CH": ACCEPT_CH}
             ua = self.headers.get("User-Agent", "")

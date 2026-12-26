@@ -221,8 +221,8 @@ const GROUPS = {
       ["Visible page", () => `${s.pageWidth} × ${s.pageHeight}`],
       ["Visual viewport", () => vv && `${Math.round(vv.width)} × ${Math.round(vv.height)} (${+vv.scale.toFixed(2)}× zoom)`],
       ["Available screen", () => (screen.availWidth !== s.width || screen.availHeight !== s.height) && `${screen.availWidth} × ${screen.availHeight}`],
-      ["Taskbar / Dock", () => (dockW || dockH) && `${dockW} px wide, ${dockH} px tall`],
-      ["Window outer", () => (outerWidth && outerHeight) && `${outerWidth} × ${outerHeight}`],
+      ["Taskbar / Dock", () => (dockW || dockH ? `${dockW} px wide, ${dockH} px tall` : "")],
+      ["Window outer", () => (outerWidth && outerHeight ? `${outerWidth} × ${outerHeight}` : "")],
       ["Window position", () => (screenX !== 0 || screenY !== 0) && `(${screenX}, ${screenY})`],
       ["Multi-monitor", () => typeof screen.isExtended === "boolean" ? yesNo(screen.isExtended) : ""],
       ["Orientation", () => orient],
@@ -257,7 +257,7 @@ const GROUPS = {
     const a = ctx.extra.audio;
     return [
       ["Sample rate", () => a?.sampleRate && `${a.sampleRate} Hz`],
-      ["Max channels", () => a?.maxChannels && `${a.maxChannels} ch`],
+      ["Max channels", () => (a?.maxChannels ? `${a.maxChannels} ch` : "")],
       ["Base latency", () => a?.baseLatencyMs !== undefined && `${a.baseLatencyMs} ms${a.outputLatencyMs ? ` (output ${a.outputLatencyMs} ms)` : ""}`],
       ["Audio fingerprint", () => a?.hash],
       ["Speech voices", () => ctx.extra.speech?.summary],

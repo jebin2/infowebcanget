@@ -84,7 +84,7 @@ class SiteTest(unittest.TestCase):
                     self.assertEqual(r.headers["Cache-Control"], "no-store")
                 else:
                     self.assertTrue(r.headers["ETag"])
-                    self.assertIn("max-age=", r.headers["Cache-Control"])
+                    self.assertEqual(r.headers["Cache-Control"], "no-cache")
 
     def test_gzip_etag_head_and_keepalive(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.site.server_port, timeout=5)
