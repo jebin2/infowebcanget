@@ -147,6 +147,8 @@ class SiteTest(unittest.TestCase):
             "CF-Timezone": "Asia/Kolkata",
             "CF-Ray": "abc-BOM",
             "CF-Visitor": '{"scheme":"https"}',
+            "CF-IPASN": "13335",
+            "CF-TLS-Version": "TLSv1.3",
             "Accept-Encoding": "gzip, br, zstd",
             "Sec-GPC": "1",
             "Sec-CH-UA-Platform": '"Linux"',
@@ -159,13 +161,34 @@ class SiteTest(unittest.TestCase):
             me = json.loads(r.read())
         self.assertEqual((me["Your address"], me["Country"], me["Reached through"]), ("203.0.113.7", "IN", "BOM"))
         self.assertEqual(me["IP version"], "IPv4 (private)")
+        self.assertEqual(me["ASN / Network"], "AS13335")
+        self.assertEqual(me["TLS"], "TLSv1.3")
         self.assertEqual(me["City"], "Mumbai")
         self.assertEqual(me["Region"], "Maharashtra (MH)")
         self.assertEqual(me["Server time zone"], "Asia/Kolkata")
         self.assertEqual(me["Protocol"], "HTTPS (HTTP/1.1)")
         self.assertEqual(me["Privacy signal (HTTP)"], "Sec-GPC: 1")
         self.assertIn("Platform=", me["Client hints (HTTP)"])
+        self.assertRegex(me["Header-order hash"], r"^[0-9a-f]{12} \(\d+ headers\)$")
         self.assertNotIn("Country", json.loads(self.request("/me")[1]))
+
+    def test_noscript_ssr_and_ping(self):
+        status, page = self.request("/", **{"CF-Connecting-IP": "198.51.100.9", "User-Agent": "<script>alert(1)</script>"})
+        self.assertEqual(status, 200)
+        self.assertIn(b"<noscript>", page)
+        self.assertIn(b"198.51.100.9", page)
+        self.assertIn(b"&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertNotIn(b"<script>alert(1)</script>", page)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.site.server_port, timeout=5)
+        try:
+            conn.request("GET", "/ping")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 204)
+            self.assertEqual(resp.read(), b"")
+            self.assertTrue(resp.getheader("X-Server-Time").isdigit())
+        finally:
+            conn.close()
 
     def test_unknown_addresses(self):
         self.assertEqual(self.request("/")[0], 200)

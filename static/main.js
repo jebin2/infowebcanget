@@ -1,6 +1,7 @@
-// Renders what collect.js and /me reveal progressively, supports search/copy,
-// and sends the report to Floater when opened through a one-time address.
+// Renders what collect.js and /me reveal progressively, supports live behavior tracking,
+// inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
 import { clientNetwork, collect, collectSlow, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
+import { createBehaviorTracker, runOptInProbe } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
 const oneTime = /^\/[a-z]{6}$/.test(location.pathname);
@@ -14,8 +15,9 @@ const CF_POPS = {
 };
 
 const MONO_LABELS = new Set([
-  "Composite ID", "Canvas hash", "WebGL hash", "Audio hash", "Font hash", "Math / libm hash",
-  "Audio fingerprint", "Font fingerprint", "Your address", "Full description", "Approximate coordinates",
+  "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
+  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint", "Header-order hash",
+  "Your address", "Full description", "Approximate coordinates", "OS accent colour",
 ]);
 
 let regionNames = null;
@@ -25,6 +27,7 @@ let extra = {};
 let serverNetwork = {};
 let networkMeta = {};
 let filterQuery = "";
+let baselineSnapshot = null;
 let scheduled = false;
 
 function element(tag, text, ...children) {
@@ -33,6 +36,8 @@ function element(tag, text, ...children) {
   if (children.length) node.append(...children);
   return node;
 }
+
+const slug = (title) => "sec-" + title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
 function enrichServerNetwork(raw) {
   const out = {};
@@ -61,7 +66,11 @@ function badgeClass(label, value) {
   if (label === "Consistency") {
     return value.startsWith("Consistent") ? "pill pill-yes" : "pill pill-warn";
   }
+  if (label === "Tampered APIs") {
+    return value === "None detected" ? "pill pill-yes" : "pill pill-warn";
+  }
   if (label === "Canvas protection" && value.includes("Noise")) return "pill pill-warn";
+  if (label === "Storage tier" && value.includes("Incognito")) return "pill pill-warn";
   return "";
 }
 
@@ -74,37 +83,78 @@ function scheduleRender() {
   });
 }
 
-function show() {
-  const info = everything();
-  const s = screenNumbers();
+function updateMonitorGraphic(s) {
   const [width, height] = [Math.round(s.width * s.scale), Math.round(s.height * s.scale)];
   byId("screen").style.aspectRatio = `${width} / ${height}`;
   byId("screen-size").textContent = `${width}\n×\n${height}`;
+  const winRect = byId("win-rect");
+  if (winRect && s.width > 0 && s.height > 0) {
+    const wPct = Math.min(100, Math.max(12, (outerWidth || s.pageWidth) / s.width * 100));
+    const hPct = Math.min(100, Math.max(12, (outerHeight || s.pageHeight) / s.height * 100));
+    const xPct = Math.min(100 - wPct, Math.max(0, (screenX || 0) / s.width * 100));
+    const yPct = Math.min(100 - hPct, Math.max(0, (screenY || 0) / s.height * 100));
+    winRect.style.left = `${xPct.toFixed(1)}%`;
+    winRect.style.top = `${yPct.toFixed(1)}%`;
+    winRect.style.width = `${wPct.toFixed(1)}%`;
+    winRect.style.height = `${hPct.toFixed(1)}%`;
+  }
+}
+
+function computeDiff(current, base) {
+  const changes = [];
+  const groups = new Set([...Object.keys(base), ...Object.keys(current)]);
+  for (const g of groups) {
+    const oldRows = base[g] || {};
+    const newRows = current[g] || {};
+    const keys = new Set([...Object.keys(oldRows), ...Object.keys(newRows)]);
+    for (const k of keys) {
+      if (k === "Local time" || g === "Behavior (live)") continue;
+      const a = oldRows[k];
+      const b = newRows[k];
+      if (a === b) continue;
+      changes.push({ group: g, label: k, before: a, after: b });
+    }
+  }
+  return changes;
+}
+
+function show() {
+  const info = everything();
+  const s = screenNumbers();
+  updateMonitorGraphic(s);
 
   const me = whoAmI(extra, s);
   byId("device").textContent = info.Device?.["Likely device"] || me.device;
   byId("summary").textContent = [info.Device?.System || me.system, me.browser, me.engine].filter(Boolean).join(" · ");
 
-  // Update header stats strip.
   let totalRows = 0;
   for (const rows of Object.values(info)) totalRows += Object.keys(rows).length;
   const stats = byId("stats");
-  const statItems = [
-    element("span", `${totalRows} signals`),
-  ];
+  const statItems = [element("span", `${totalRows} signals`)];
   const fpId = info["Privacy & Fingerprint"]?.["Composite ID"];
   if (fpId) statItems.push(element("span", `ID ${fpId}`));
-  if (networkMeta.rttMs !== undefined) statItems.push(element("span", `${networkMeta.rttMs} ms RTT`));
+  const rtt = extra.jitter?.avg ?? networkMeta.rttMs;
+  if (rtt !== undefined) statItems.push(element("span", `${rtt} ms RTT`));
   const consistency = info["Privacy & Fingerprint"]?.Consistency;
   if (consistency && !consistency.startsWith("Consistent")) {
     const warn = element("span", "Anomaly detected");
     warn.className = "stat-warn";
     statItems.push(warn);
   }
+  const diffList = baselineSnapshot ? computeDiff(info, baselineSnapshot) : null;
+  const diffLookup = new Map();
+  if (diffList) {
+    for (const c of diffList) diffLookup.set(`${c.group}::${c.label}`, c);
+    const pill = element("span", `${diffList.length} diff${diffList.length === 1 ? "" : "s"} vs snapshot`);
+    pill.className = diffList.length ? "stat-warn" : "";
+    statItems.push(pill);
+  }
   stats.replaceChildren(...statItems);
 
-  // Filter and render sections.
+  // Category jump pills.
   const q = filterQuery.trim().toLowerCase();
+  const jumps = byId("jumps");
+  const jumpLinks = [];
   const frag = document.createDocumentFragment();
   let shownRows = 0;
 
@@ -115,25 +165,56 @@ function show() {
       : Object.entries(rows);
     if (!entries.length) continue;
 
+    const secId = slug(title);
+    const chip = element("a", title);
+    chip.href = `#${secId}`;
+    jumpLinks.push(chip);
+
     shownRows += entries.length;
     const h2 = element("h2", "");
     h2.append(document.createTextNode(title), element("span", String(entries.length)));
     const dl = element("dl", "");
     for (const [label, value] of entries) {
       const dd = element("dd", "");
+      if (label === "OS accent colour" && extra.sysColors?.accent) {
+        const sw = element("span", "");
+        sw.className = "swatch";
+        sw.style.backgroundColor = extra.sysColors.accent;
+        dd.append(sw);
+      }
       const cls = badgeClass(label, value);
       if (cls) {
         const pill = element("span", value);
         pill.className = cls;
         dd.append(pill);
       } else {
-        dd.textContent = value;
+        dd.append(document.createTextNode(value));
+      }
+      if (label === "Canvas hash" && extra.canvas?.dataUrl) {
+        const img = document.createElement("img");
+        img.src = extra.canvas.dataUrl;
+        img.alt = "Rendered Canvas 2D fingerprint sample";
+        img.className = "canvas-preview";
+        dd.append(img);
+      }
+      const diff = diffLookup.get(`${title}::${label}`);
+      if (diff) {
+        const note = element("div", diff.before === undefined ? "New since snapshot" : `Was: ${diff.before}`);
+        note.className = "diff-note";
+        dd.append(note);
       }
       if (MONO_LABELS.has(label)) dd.classList.add("mono");
-      dl.append(element("div", "", element("dt", label), dd));
+      const row = element("div", "", element("dt", label), dd);
+      if (diff) row.classList.add("row-changed");
+      dl.append(row);
     }
-    frag.append(element("section", "", h2, dl));
+    const sec = element("section", "", h2, dl);
+    sec.id = secId;
+    frag.append(sec);
   }
+
+  jumps.replaceChildren(...jumpLinks);
+  jumps.hidden = jumpLinks.length < 2;
 
   if (!shownRows && q) {
     const empty = element("p", `No signals matching "${filterQuery.trim()}".`);
@@ -197,6 +278,68 @@ byId("copy-json").addEventListener("click", () => {
   copyWithFeedback(byId("copy-json"), JSON.stringify(everything(), null, 2), "Copy JSON");
 });
 
+const snapBtn = byId("snapshot");
+snapBtn.addEventListener("click", () => {
+  if (baselineSnapshot) {
+    baselineSnapshot = null;
+    snapBtn.textContent = "Pin snapshot";
+  } else {
+    baselineSnapshot = everything();
+    snapBtn.textContent = "Clear snapshot";
+  }
+  scheduleRender();
+});
+
+const diffToggle = byId("diff-toggle");
+const diffPanel = byId("diff-panel");
+diffToggle.addEventListener("click", () => {
+  diffPanel.hidden = !diffPanel.hidden;
+  if (!diffPanel.hidden) byId("diff-input").focus();
+});
+
+byId("diff-run").addEventListener("click", () => {
+  const out = byId("diff-output");
+  try {
+    const parsed = JSON.parse(byId("diff-input").value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected a JSON object.");
+    baselineSnapshot = parsed;
+    snapBtn.textContent = "Clear snapshot";
+    const changes = computeDiff(everything(), parsed);
+    if (!changes.length) {
+      out.textContent = "Identical! No differences found vs pasted JSON.";
+    } else {
+      out.replaceChildren(
+        element("p", `${changes.length} difference${changes.length === 1 ? "" : "s"} found (also highlighted inline below):`),
+        element("ul", "", ...changes.slice(0, 40).map((c) => {
+          const text = c.before === undefined
+            ? `[+] ${c.group} → ${c.label}: ${c.after}`
+            : c.after === undefined
+              ? `[-] ${c.group} → ${c.label}: removed (was ${c.before})`
+              : `[~] ${c.group} → ${c.label}: ${c.before}  ⇒  ${c.after}`;
+          return element("li", text);
+        }))
+      );
+    }
+    scheduleRender();
+  } catch (err) {
+    out.textContent = `Could not parse JSON: ${err.message}`;
+  }
+});
+
+// Wire opt-in permission sandbox buttons (NEVER triggered automatically).
+for (const btn of document.querySelectorAll("[data-optin]")) {
+  btn.addEventListener("click", async () => {
+    const kind = btn.dataset.optin;
+    const resultEl = byId(`optin-${kind}`);
+    resultEl.textContent = "Requesting…";
+    try {
+      resultEl.textContent = await runOptInProbe(kind);
+    } catch (err) {
+      resultEl.textContent = `Blocked or failed (${err?.message || err})`;
+    }
+  });
+}
+
 const filterInput = byId("filter");
 filterInput.addEventListener("input", () => {
   filterQuery = filterInput.value;
@@ -204,7 +347,7 @@ filterInput.addEventListener("input", () => {
 });
 
 addEventListener("keydown", (e) => {
-  if (e.key === "/" && document.activeElement !== filterInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  if (e.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName) && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     filterInput.focus();
   } else if (e.key === "Escape" && document.activeElement === filterInput) {
@@ -213,6 +356,12 @@ addEventListener("keydown", (e) => {
     filterInput.blur();
     scheduleRender();
   }
+});
+
+// Start passive live behavioral tracker (zero permission, never stores key values).
+extra.behavior = createBehaviorTracker((b) => {
+  extra.behavior = b;
+  scheduleRender();
 });
 
 // Initial instant paint.

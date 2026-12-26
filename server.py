@@ -1,7 +1,8 @@
 """infowebcanget.voidall.com: shows visitors what their browser reveals about their device.
 
-  GET  /                -> the page
+  GET  /                -> the page (with server-rendered <noscript> telemetry)
   GET  /me              -> what only the server can see: address, country, headers, protocol
+  GET  /ping            -> 204 No Content for lightweight latency/jitter measurement
 
 The Floater tool (https://github.com/jebin2/infowebcanget#floater) also uses one-time addresses:
 
@@ -17,6 +18,7 @@ import argparse
 import gzip
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import math
@@ -67,6 +69,7 @@ CSP = (
     "style-src-attr 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+NOSCRIPT_MARKER = b"<!--NOSCRIPT-->"
 
 
 def _pack_asset(kind, data):
@@ -93,6 +96,7 @@ def load_static(folder):
 
 STATIC = load_static(Path(__file__).resolve().parent / "static")
 PAGE = STATIC.pop("/index.html")
+PAGE_PARTS = PAGE[1].partition(NOSCRIPT_MARKER)
 
 
 def clean(raw):
@@ -140,9 +144,35 @@ def parse_protocol(headers, request_version):
             scheme = ""
     if not scheme:
         scheme = headers.get("X-Forwarded-Proto", "").split(",")[0].strip().upper()
-    if scheme and request_version:
-        return f"{scheme} ({request_version})"
-    return scheme or request_version
+    http_ver = clean_text(headers.get("CF-HTTP-Version", ""), 20) or request_version
+    if scheme and http_ver:
+        return f"{scheme} ({http_ver})"
+    return scheme or http_ver
+
+
+def header_order_fingerprint(headers):
+    """JA4H-style fingerprint of HTTP header names in the exact order sent by the client."""
+    names = [k.lower() for k in headers.keys() if not k.lower().startswith("cf-")]
+    if not names:
+        return ""
+    digest = hashlib.sha256(",".join(names).encode("ascii", "ignore")).hexdigest()[:12]
+    return f"{digest} ({len(names)} headers)"
+
+
+def render_noscript_block(details, user_agent):
+    """HTML-escaped server-side fallback showing what is leaked even with JS disabled."""
+    rows = dict(details)
+    if user_agent:
+        rows["User-Agent (HTTP)"] = clean_text(user_agent, 300)
+    items = "".join(
+        f"<div><dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd></div>"
+        for k, v in rows.items()
+    )
+    return (
+        "<noscript><section class=\"noscript-card\">"
+        "<h2>Visible even with JavaScript disabled<span>server-side</span></h2>"
+        f"<dl>{items}</dl></section></noscript>"
+    ).encode("utf-8")
 
 
 class Sessions:
@@ -230,9 +260,11 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_get(self, head_only=False):
         path = self.path.partition("?")[0]
         if path == "/":
-            return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=head_only)
+            return self.answer_page(head_only=head_only)
         if path in STATIC:
             return self.answer_asset(STATIC[path], cache="public, max-age=86400", head_only=head_only)
+        if path == "/ping":
+            return self.answer(204, "text/plain", b"", extra_headers={"X-Server-Time": str(int(time.time() * 1000))}, head_only=True)
         if path == "/me":
             extra = {"X-Server-Time": str(int(time.time() * 1000)), "Accept-CH": ACCEPT_CH}
             ua = self.headers.get("User-Agent", "")
@@ -243,8 +275,22 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.sessions.result(path[len("/result/"):], self.headers.get("X-Secret", ""))
             return self.answer_json(200, result, head_only=head_only) if result else self.answer_text(404, "not found", head_only=head_only)
         if not head_only and self.server.sessions.open(path[1:]):
-            return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=False)
+            return self.answer_page(head_only=False)
         self.answer_text(404, "This address is unknown or has expired.", head_only=head_only)
+
+    def answer_page(self, head_only=False):
+        if PAGE_PARTS[1]:
+            block = render_noscript_block(self.visitor_details(), self.headers.get("User-Agent", ""))
+            raw = PAGE_PARTS[0] + block + PAGE_PARTS[2]
+        else:
+            raw = PAGE[1]
+        extra = {"Vary": "Accept-Encoding", "Accept-CH": ACCEPT_CH}
+        if self._accepts_gzip():
+            data = gzip.compress(raw, compresslevel=6)
+            extra["Content-Encoding"] = "gzip"
+        else:
+            data = raw
+        self.answer(200, "text/html", data, cache="no-store", extra_headers=extra, head_only=head_only)
 
     def visitor(self):
         # Behind Cloudflare every visitor comes from the tunnel; this header tells them apart.
@@ -278,9 +324,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get(h)
         ]
 
+        tls_parts = [
+            clean_text(self.headers.get("CF-TLS-Version", ""), 30),
+            clean_text(self.headers.get("CF-TLS-Cipher", ""), 80),
+        ]
+        tls = " · ".join(p for p in tls_parts if p)
+
+        asn = clean_text(self.headers.get("CF-IPASN", ""), 40)
+        if asn and asn.isdigit():
+            asn = f"AS{asn}"
+
         found = {
             "Your address": ip,
             "IP version": describe_ip(ip),
+            "ASN / Network": asn,
             "Country": clean_text(self.headers.get("CF-IPCountry", ""), 20),
             "Continent": clean_text(self.headers.get("CF-IPContinent", ""), 20),
             "Region": region,
@@ -290,8 +347,10 @@ class Handler(BaseHTTPRequestHandler):
             "Server time zone": clean_text(self.headers.get("CF-Timezone", ""), 60),
             "Reached through": clean_text(self.headers.get("CF-Ray", "").partition("-")[2], 30),
             "Protocol": clean_text(parse_protocol(self.headers, self.request_version), 40),
+            "TLS": tls,
             "Compression": clean_text(self.headers.get("Accept-Encoding", ""), 100),
             "Preferred languages": clean_text(self.headers.get("Accept-Language", ""), 200),
+            "Header-order hash": header_order_fingerprint(self.headers),
             "Privacy signal (HTTP)": ", ".join(privacy),
             "Client hints (HTTP)": "; ".join(hints)[:380],
             "Fetch metadata": ", ".join(fetch_parts),
@@ -352,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self, status, kind, data, cache="no-store", extra_headers=None, head_only=False):
         self.send_response(status)
-        if status != 304:
+        if status not in (204, 304):
             self.send_header("Content-Type", kind + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)

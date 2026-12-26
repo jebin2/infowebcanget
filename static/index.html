@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="See everything your browser tells a website about your device: hardware, screen, GPU, audio, fonts, fingerprints, network and more. Nothing is saved.">
+<meta name="description" content="See everything your browser tells a website about your device: hardware, screen, GPU, audio, fonts, fingerprints, live behavior, network and more. Nothing is saved.">
 <meta name="color-scheme" content="light dark">
 <title>Info Web Can Get: what your device tells a website</title>
 <link rel="stylesheet" href="/style.css">
@@ -15,22 +15,72 @@
 <body>
 <main>
   <header>
-    <div class="screen" id="screen" aria-hidden="true"><span id="screen-size"></span></div>
+    <div class="screen" id="screen" aria-hidden="true">
+      <div class="win-rect" id="win-rect"></div>
+      <span id="screen-size"></span>
+    </div>
     <div class="hero">
       <h1 id="device">Looking at your device</h1>
-      <p id="summary">This page needs JavaScript to read your screen and browser.</p>
+      <p id="summary">JavaScript is off — see below what the server still learns from your HTTP request alone.</p>
       <div class="stats" id="stats" aria-live="polite"></div>
       <p id="status" role="status"></p>
       <div class="controls" id="controls" hidden>
         <input id="filter" type="search" placeholder="Filter signals… (press /)" aria-label="Filter signals" autocomplete="off" spellcheck="false">
         <button id="copy" type="button">Copy text</button>
         <button id="copy-json" type="button" class="secondary">Copy JSON</button>
+        <button id="snapshot" type="button" class="secondary">Pin snapshot</button>
+        <button id="diff-toggle" type="button" class="secondary">Compare JSON</button>
       </div>
     </div>
   </header>
+
+  <div class="diff-panel" id="diff-panel" hidden>
+    <p>Paste a JSON export from another browser, Incognito tab, or VPN session to diff against this page (100% local):</p>
+    <textarea id="diff-input" rows="4" placeholder='{"Device": {"Likely device": "..."}, ...}'></textarea>
+    <div class="diff-actions">
+      <button id="diff-run" type="button">Compare now</button>
+    </div>
+    <div id="diff-output" class="diff-output"></div>
+  </div>
+
+  <nav class="jumps" id="jumps" aria-label="Jump to section" hidden></nav>
+
+  <!--NOSCRIPT-->
   <div id="groups"></div>
+
+  <details class="sandbox" id="sandbox">
+    <summary>Try permission-gated APIs <span>(opt-in — nothing runs unless you click)</span></summary>
+    <p class="sandbox-note">Everything above is read silently without asking. Click any button below to see how much more a single "Allow" prompt exposes:</p>
+    <div class="sandbox-grid">
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="geolocation">Location (GPS)</button>
+        <span id="optin-geolocation" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="localFonts">All installed fonts</button>
+        <span id="optin-localFonts" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="multiScreen">All monitors</button>
+        <span id="optin-multiScreen" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="mediaLabels">Camera &amp; mic names</button>
+        <span id="optin-mediaLabels" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="clipboard">Read clipboard</button>
+        <span id="optin-clipboard" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="motion">Gyroscope / compass</button>
+        <span id="optin-motion" class="sandbox-out">Not requested</span>
+      </div>
+    </div>
+  </details>
+
   <footer>
-    <p>Any website you open can read all of this without asking permission. Nothing is saved, logged or sent to third parties.
+    <p>Any website you open can read everything above without asking permission. Nothing is saved, logged or sent to third parties.
     <a href="https://github.com/jebin2/infowebcanget">See the code</a></p>
   </footer>
 </main>

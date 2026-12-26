@@ -1,5 +1,6 @@
-// Deep zero-permission browser, hardware, rendering and fingerprint probes.
-// Every probe is self-contained, timeout-guarded, leak-free and never prompts the user.
+// Deep zero-permission browser, hardware, rendering, behavioral and fingerprint probes.
+// Every passive probe is self-contained, timeout-guarded, leak-free and never prompts the user.
+// Permission-gated probes live exclusively in runOptInProbe() and run ONLY when clicked.
 
 // Fast deterministic 64-bit hash (dual FNV-1a), works synchronously in HTTP and HTTPS contexts.
 export function fastHash(input) {
@@ -31,14 +32,69 @@ export function withTimeout(promise, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
-// ── WebGL / GPU ───────────────────────────────────────────────────────────────
+function rgbToHex(rgb) {
+  const m = String(rgb || "").match(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/i);
+  if (!m) return "";
+  return "#" + m.slice(1, 4).map((n) => Number(n).toString(16).padStart(2, "0")).join("");
+}
+
+// ── WebGL / GPU (Parameters + Rendered 3D Pixel Hash) ─────────────────────────
+
+function renderWebGLTriangleHash(gl) {
+  try {
+    const vsSrc = "attribute vec2 p;attribute vec3 c;varying vec3 v;void main(){v=c;gl_Position=vec4(p,0.0,1.0);}";
+    const fsSrc = "precision mediump float;varying vec3 v;void main(){gl_FragColor=vec4(v,1.0);}";
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return "";
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return "";
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -0.8, -0.7, 0.95, 0.25, 0.15,
+       0.85, -0.5, 0.1, 0.75, 0.65,
+       0.05,  0.85, 0.18, 0.35, 0.95,
+    ]), gl.STATIC_DRAW);
+    const pLoc = gl.getAttribLocation(prog, "p");
+    const cLoc = gl.getAttribLocation(prog, "c");
+    gl.enableVertexAttribArray(pLoc);
+    gl.vertexAttribPointer(pLoc, 2, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(cLoc);
+    gl.vertexAttribPointer(cLoc, 3, gl.FLOAT, false, 20, 8);
+    gl.viewport(0, 0, 64, 64);
+    gl.clearColor(0.05, 0.08, 0.08, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const pixels = new Uint8Array(64 * 64 * 4);
+    gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    let acc = "";
+    for (let i = 0; i < pixels.length; i += 16) acc += String.fromCharCode(pixels[i] ^ pixels[i + 1]);
+    return fastHash(acc).slice(0, 12);
+  } catch {
+    return "";
+  }
+}
 
 export function probeWebGL() {
   const canvas = document.createElement("canvas");
-  let gl = canvas.getContext("webgl2");
+  canvas.width = 64;
+  canvas.height = 64;
+  let gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true });
   let version = "WebGL 2";
   if (!gl) {
-    gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    gl = canvas.getContext("webgl", { preserveDrawingBuffer: true })
+      || canvas.getContext("experimental-webgl");
     version = gl ? "WebGL 1" : "";
   }
   if (!gl) return null;
@@ -63,11 +119,12 @@ export function probeWebGL() {
     const fragHigh = gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
     const precision = fragHigh ? `${fragHigh.precision}-bit highp` : "";
     const software = /swiftshader|llvmpipe|softpipe|microsoft basic render|software rasterizer|mesa offscreen/i.test(renderer);
+    const renderHash = renderWebGLTriangleHash(gl);
 
     const sig = [
       version, vendor, renderer, shading, maxTex,
       maxVp ? `${maxVp[0]}x${maxVp[1]}` : "",
-      maxRb, maxVertAttr, maxTexUnits, maxSamples, maxAniso, precision,
+      maxRb, maxVertAttr, maxTexUnits, maxSamples, maxAniso, precision, renderHash,
       exts.slice().sort().join(","),
     ].join("|");
 
@@ -84,6 +141,7 @@ export function probeWebGL() {
       precision,
       extensions: exts.length,
       software,
+      renderHash,
       hash: fastHash(sig),
     };
   } finally {
@@ -105,7 +163,7 @@ export async function probeWebGPU() {
   };
 }
 
-// ── Canvas 2D Fingerprint + Noise Detection ───────────────────────────────────
+// ── Canvas 2D Fingerprint + Noise Detection + Inline Preview ──────────────────
 
 function renderCanvasSample() {
   const c = document.createElement("canvas");
@@ -120,7 +178,7 @@ function renderCanvasSample() {
   grad.addColorStop(1, "#2563eb");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 240, 60);
-  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.fillStyle = "rgba(255,255,255,0.88)";
   ctx.font = "15px sans-serif";
   ctx.fillText("InfoWebCanGet \ud83d\ude80 0123", 10, 24);
   ctx.globalCompositeOperation = "multiply";
@@ -142,7 +200,6 @@ export function probeCanvas() {
   if (!a) return null;
   const b = renderCanvasSample();
   const randomized = a !== b;
-  // Also check synchronous image export format support via 1×1 canvas.
   const tiny = document.createElement("canvas");
   tiny.width = 1;
   tiny.height = 1;
@@ -152,7 +209,151 @@ export function probeCanvas() {
   return {
     hash: fastHash(a),
     randomized,
+    dataUrl: a,
     imageFormats: formats.join(", "),
+  };
+}
+
+// ── Emoji / Unicode OS Version Probe ──────────────────────────────────────────
+
+export function probeEmojiMetrics() {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 32;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  ctx.font = "24px sans-serif";
+  const singleWidth = ctx.measureText("\ud83d\ude00").width; // 😀 baseline
+  // ZWJ sequences render as a single glyph (~singleWidth) only if OS supports that Unicode release.
+  const u151 = ctx.measureText("\ud83d\udc26\u200d\ud83d\udd25").width; // 🐦‍🔥 Unicode 15.1 (iOS 17.4 / Win11 23H2 / Android 14+)
+  const u14 = ctx.measureText("\ud83e\udee0").width; // 🫠 Unicode 14.0
+  const u15 = ctx.measureText("\ud83e\udee8").width; // 🫨 Unicode 15.0
+  const u16 = ctx.measureText("\ud83e\udee9").width; // 🫩 Unicode 16.0 (2024/2025 OSes)
+  const samples = ["\ud83d\ude00", "\ud83e\udee0", "\ud83e\udee8", "\ud83d\udc26\u200d\ud83d\udd25", "\ud83e\udee9"].map((e) => {
+    const m = ctx.measureText(e);
+    return `${m.width.toFixed(2)}:${(m.actualBoundingBoxAscent || 0).toFixed(2)}:${(m.actualBoundingBoxDescent || 0).toFixed(2)}`;
+  });
+  const supports151 = singleWidth > 0 && u151 <= singleWidth * 1.45;
+  const generation = supports151
+    ? (u16 > 0 && Math.abs(u16 - singleWidth) < singleWidth * 0.3 ? "Unicode 15.1–16 (modern OS)" : "Unicode 15.1+")
+    : (u15 > 0 && u14 > 0 ? "Unicode 14–15" : "Older Unicode");
+  return {
+    generation,
+    hash: fastHash(samples.join("|")).slice(0, 12),
+  };
+}
+
+// ── OS Accent Color & System Palette Leak ─────────────────────────────────────
+
+export function probeSystemColors() {
+  if (!document.body) return null;
+  const el = document.createElement("div");
+  el.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;accent-color:AccentColor;color:Highlight;background-color:Canvas;border-color:AccentColor;";
+  document.body.appendChild(el);
+  const cs = getComputedStyle(el);
+  const accent = rgbToHex(cs.borderTopColor);
+  const highlight = rgbToHex(cs.color);
+  const canvas = rgbToHex(cs.backgroundColor);
+  el.remove();
+  const primary = accent || highlight;
+  if (!primary) return null;
+  return {
+    accent: primary,
+    highlight,
+    canvas,
+    summary: [accent && `Accent ${accent}`, highlight && highlight !== accent && `Highlight ${highlight}`].filter(Boolean).join(" · "),
+  };
+}
+
+// ── DOMRect Sub-Pixel Layout Hash ─────────────────────────────────────────────
+
+export function probeDomRectHash() {
+  if (!document.body) return "";
+  const el = document.createElement("div");
+  el.style.cssText = "position:fixed;top:-9999px;left:-9999px;font:13.37px/1.19 serif;transform:rotate(1.37deg) scale(1.03);white-space:nowrap;";
+  el.textContent = "mmlliWW0123456789@#%&";
+  document.body.appendChild(el);
+  const r = el.getBoundingClientRect();
+  el.remove();
+  const sig = [r.width, r.height, r.top, r.left, r.right, r.bottom].map((n) => n.toFixed(6)).join(",");
+  return fastHash(sig).slice(0, 12);
+}
+
+// ── Spoofing, Lie Detector, Hardened Profiles & Storage Disk Inference ────────
+
+export function probeIntegrity(me, extra) {
+  const tampered = [];
+  const checkNative = (label, fn) => {
+    if (typeof fn !== "function") return;
+    try {
+      const s = Function.prototype.toString.call(fn);
+      if (!s.includes("[native code]")) tampered.push(label);
+    } catch {
+      tampered.push(label);
+    }
+  };
+  checkNative("Canvas.toDataURL", HTMLCanvasElement.prototype?.toDataURL);
+  checkNative("Canvas.measureText", CanvasRenderingContext2D.prototype?.measureText);
+  checkNative("WebGL.getParameter", window.WebGLRenderingContext?.prototype?.getParameter);
+  checkNative("Audio.getChannelData", window.AudioBuffer?.prototype?.getChannelData);
+  checkNative("Date.getTimezoneOffset", Date.prototype?.getTimezoneOffset);
+
+  // Feature-generation probe (detects real engine generation even under spoofed UA).
+  const features = [];
+  if (typeof Promise.withResolvers === "function") features.push("ES2024");
+  if (typeof Set.prototype.union === "function") features.push("Set-ops");
+  if (typeof globalThis.Iterator?.prototype?.map === "function") features.push("Iterator-helpers");
+  if (globalThis.CSS?.supports?.("anchor-name: --a")) features.push("CSS-Anchor");
+  if (globalThis.CSS?.supports?.("light-dark(#000, #fff)")) features.push("light-dark()");
+  if (globalThis.CSS?.supports?.("field-sizing: content")) features.push("field-sizing");
+
+  const uaLies = [];
+  const chromeMatch = (navigator.userAgent || "").match(/(?:Chrome|CriOS)\/(\d+)/);
+  if (chromeMatch && Number(chromeMatch[1]) < 119 && typeof Promise.withResolvers === "function") {
+    uaLies.push(`Claims Chrome ${chromeMatch[1]} but has ES2024+`);
+  }
+  const ffMatch = (navigator.userAgent || "").match(/Firefox\/(\d+)/);
+  if (ffMatch && Number(ffMatch[1]) < 121 && typeof Promise.withResolvers === "function") {
+    uaLies.push(`Claims Firefox ${ffMatch[1]} but has ES2024+`);
+  }
+
+  // Hardened privacy profile heuristics.
+  const profiles = [];
+  if (extra.brave) profiles.push("Brave Shields");
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const rfpLikely = tz === "UTC"
+    && Number.isInteger(devicePixelRatio)
+    && (innerWidth % 200 === 0 || innerHeight % 100 === 0)
+    && Boolean(extra.canvas?.randomized || /Firefox/.test(navigator.userAgent));
+  if (rfpLikely) profiles.push("Firefox resistFingerprinting / Tor-like");
+  const lockdownLikely = /iPhone|iPad|Macintosh/.test(navigator.userAgent)
+    && me.engine === "WebKit"
+    && !extra.webgl
+    && !("getGamepads" in navigator);
+  if (lockdownLikely) profiles.push("Safari Lockdown Mode");
+
+  // Chromium storage quota -> estimated physical disk tier OR private/incognito heuristic.
+  let storageInference = "";
+  const quota = extra.storage?.quota;
+  if (typeof quota === "number" && quota > 0 && me.engine === "Blink") {
+    if (quota < 650e6) {
+      storageInference = "Low quota (likely Private / Incognito tab)";
+    } else {
+      const estGb = quota / 0.6 / 1e9;
+      const tiers = [32, 64, 128, 256, 512, 1000, 2000, 4000, 8000];
+      const nearest = tiers.reduce((best, t) => (Math.abs(t - estGb) < Math.abs(best - estGb) ? t : best), tiers[0]);
+      storageInference = nearest >= 1000
+        ? `~${nearest / 1000} TB disk class (inferred from quota)`
+        : `~${nearest} GB disk class (inferred from quota)`;
+    }
+  }
+
+  return {
+    tampered,
+    featureGen: features.join(", "),
+    uaLies,
+    profiles: profiles.join(", "),
+    storageInference,
   };
 }
 
@@ -225,27 +426,19 @@ export async function probeSpeechVoices() {
   const def = voices.find((v) => v.default);
   const parts = [`${voices.length} (${local} local)`];
   if (def?.lang) parts.push(`default ${def.lang}`);
-  return {
-    count: voices.length,
-    local,
-    summary: parts.join(", "),
-  };
+  return { count: voices.length, local, summary: parts.join(", ") };
 }
 
 // ── Zero-Reflow Canvas Font Detection ─────────────────────────────────────────
 
 const FONT_CANDIDATES = [
-  // Apple / macOS / iOS
   "SF Pro", "SF Pro Display", "Helvetica Neue", "Menlo", "Monaco", "Avenir", "Avenir Next",
   "Optima", "Geneva", "Apple Color Emoji", "Apple SD Gothic Neo", "Hiragino Sans", "PingFang SC",
-  // Windows
   "Segoe UI", "Segoe UI Emoji", "Consolas", "Calibri", "Cambria", "Bahnschrift",
   "Cascadia Code", "Cascadia Mono", "Candara", "Corbel", "Gabriola", "Franklin Gothic Medium",
   "Malgun Gothic", "Meiryo", "Microsoft YaHei", "MS Gothic",
-  // Linux / Android
   "Ubuntu", "Ubuntu Mono", "DejaVu Sans", "DejaVu Sans Mono", "Liberation Sans", "Liberation Mono",
   "Noto Sans", "Noto Color Emoji", "Cantarell", "Droid Sans", "Roboto", "Fira Sans",
-  // Cross-platform / Web / Dev / Office
   "Arial", "Arial Black", "Verdana", "Tahoma", "Trebuchet MS", "Georgia", "Times New Roman",
   "Courier New", "Comic Sans MS", "Impact", "Palatino", "Garamond", "Bookman", "Lucida Console",
   "Lucida Sans Unicode", "Inter", "Fira Code", "JetBrains Mono", "Source Code Pro", "IBM Plex Mono",
@@ -324,10 +517,11 @@ export async function probeMediaDevices() {
   return parts.length ? parts.join(", ") : "None detected (or hidden)";
 }
 
-// ── Media Capabilities, Hardware Video Decode & DRM ───────────────────────────
+// ── Media Capabilities, Hardware & HDR Video Decode, DRM ──────────────────────
 
 export async function probeMediaCapabilities() {
   const hw = [];
+  const hdr = [];
   if (navigator.mediaCapabilities?.decodingInfo) {
     const codecs = [
       ["H.264", 'video/mp4; codecs="avc1.640028"'],
@@ -342,6 +536,24 @@ export async function probeMediaCapabilities() {
           video: { contentType, width: 1920, height: 1080, bitrate: 5_000_000, framerate: 30 },
         });
         if (res.supported) hw.push(res.powerEfficient ? `${label} (HW)` : `${label} (SW)`);
+      } catch { /* skip */ }
+    }));
+
+    const hdrChecks = [
+      ["HDR10 (PQ)", "pq"],
+      ["HLG", "hlg"],
+    ];
+    await Promise.all(hdrChecks.map(async ([label, transferFunction]) => {
+      try {
+        const res = await navigator.mediaCapabilities.decodingInfo({
+          type: "file",
+          video: {
+            contentType: 'video/mp4; codecs="av01.0.09M.10"',
+            width: 3840, height: 2160, bitrate: 15_000_000, framerate: 30,
+            hdrMetadataType: "smpteSt2086", colorGamut: "rec2020", transferFunction,
+          },
+        });
+        if (res.supported) hdr.push(res.powerEfficient ? `${label} (HW)` : label);
       } catch { /* skip */ }
     }));
   }
@@ -364,6 +576,7 @@ export async function probeMediaCapabilities() {
 
   return {
     hardwareDecode: hw.join(", "),
+    hdrDecode: hdr.join(", "),
     drm: drm.join(", "),
   };
 }
@@ -433,6 +646,24 @@ export function probeWebRTC() {
   });
 }
 
+// ── Lightweight /ping Latency & Jitter Probe ──────────────────────────────────
+
+export async function probeLatencyJitter(samples = 3) {
+  const rtts = [];
+  for (let i = 0; i < samples; i++) {
+    const t0 = performance.now();
+    const res = await fetch("/ping", { cache: "no-store" });
+    if (!res.ok) return null;
+    rtts.push(Math.max(0.5, performance.now() - t0));
+  }
+  const min = Math.round(Math.min(...rtts));
+  const avg = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length);
+  let jitterSum = 0;
+  for (let i = 1; i < rtts.length; i++) jitterSum += Math.abs(rtts[i] - rtts[i - 1]);
+  const jitter = Math.round(jitterSum / Math.max(1, rtts.length - 1));
+  return { min, avg, jitter, summary: `${avg} ms avg (min ${min} ms, ±${jitter} ms jitter)` };
+}
+
 // ── Keyboard Layout, WebAssembly, Timer Precision, Safe Area, Scrollbar ───────
 
 export async function probeKeyboardLayout() {
@@ -450,16 +681,12 @@ export function probeWasmFeatures() {
   const valid = (bytes) => {
     try { return WebAssembly.validate(new Uint8Array(bytes)); } catch { return false; }
   };
-  // Official minimal WASM feature probes:
-  // SIMD v128
   if (valid([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])) {
     features.push("SIMD");
   }
-  // Bulk memory
   if (valid([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 10, 14, 1, 12, 0, 65, 0, 65, 0, 65, 0, 252, 11, 0, 11])) {
     features.push("Bulk memory");
   }
-  // Exception handling
   if (valid([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 6, 64, 25, 11, 11])) {
     features.push("Exceptions");
   }
@@ -502,9 +729,11 @@ export function probeLayoutMetrics() {
   const baseFontSize = getComputedStyle(document.documentElement).fontSize;
   probe.remove();
   const hasInset = insets.some((n) => n > 0);
+  const topHint = insets[0] >= 54 ? " (Dynamic Island)" : insets[0] >= 40 ? " (Notch)" : "";
   return {
     scrollbarWidth: scrollbarWidth ? `${scrollbarWidth} px (classic)` : "0 px (overlay)",
-    safeAreaInsets: hasInset ? `top ${insets[0]}, right ${insets[1]}, bottom ${insets[2]}, left ${insets[3]} px` : "",
+    safeAreaTop: insets[0],
+    safeAreaInsets: hasInset ? `top ${insets[0]}, right ${insets[1]}, bottom ${insets[2]}, left ${insets[3]} px${topHint}` : "",
     baseFontSize,
   };
 }
@@ -517,10 +746,204 @@ export async function probeWebXR() {
   return modes.length ? modes.join(", ") : null;
 }
 
-// ── Composite Fingerprint & Entropy Estimate ──────────────────────────────────
+// ── Live Passive Behavioral Tracker (Zero Permission, Never Stores Keys!) ─────
+
+export function createBehaviorTracker(onUpdate) {
+  const state = {
+    pointerType: "",
+    pollingHz: 0,
+    stylus: "",
+    scrollStyle: "",
+    typingCadence: "",
+    tabSwitches: 0,
+    focusLosses: 0,
+  };
+  const ptrDeltas = [];
+  let lastPtrTime = 0;
+  let lastEmit = 0;
+  const keyDownAt = new Map();
+  const dwells = [];
+  const flights = [];
+  let lastKeyUp = 0;
+
+  const notify = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastEmit < 350) return;
+    lastEmit = now;
+    onUpdate({ ...state });
+  };
+
+  addEventListener("pointermove", (e) => {
+    state.pointerType = e.pointerType || state.pointerType;
+    if (e.pointerType === "pen") {
+      state.stylus = `pressure ${e.pressure.toFixed(2)}, tilt (${e.tiltX}°, ${e.tiltY}°)`;
+    }
+    const events = e.getCoalescedEvents?.() || [e];
+    for (const ev of events) {
+      if (lastPtrTime > 0) {
+        const dt = ev.timeStamp - lastPtrTime;
+        if (dt > 0.3 && dt < 50) {
+          ptrDeltas.push(dt);
+          if (ptrDeltas.length > 40) ptrDeltas.shift();
+        }
+      }
+      lastPtrTime = ev.timeStamp;
+    }
+    if (ptrDeltas.length >= 8) {
+      const sorted = ptrDeltas.slice().sort((a, b) => a - b);
+      const med = sorted[sorted.length >> 1];
+      const hz = Math.round(1000 / med);
+      if (hz >= 20 && hz <= 4000) state.pollingHz = hz;
+    }
+    notify();
+  }, { passive: true });
+
+  addEventListener("wheel", (e) => {
+    const ay = Math.abs(e.deltaY);
+    if (!ay) return;
+    const isDiscrete = e.deltaMode === 1 || (Number.isInteger(ay) && (ay % 100 === 0 || ay % 120 === 0 || ay >= 40));
+    state.scrollStyle = isDiscrete ? `Discrete wheel (${Math.round(ay)}px step)` : "Smooth trackpad / precision scroll";
+    notify();
+  }, { passive: true });
+
+  addEventListener("keydown", (e) => {
+    if (e.repeat) return;
+    const now = performance.now();
+    // Key code is used only as a transient pairing key and never logged or displayed.
+    keyDownAt.set(e.code, now);
+    if (lastKeyUp > 0 && now - lastKeyUp < 1500) {
+      flights.push(now - lastKeyUp);
+      if (flights.length > 20) flights.shift();
+    }
+  }, { passive: true });
+
+  addEventListener("keyup", (e) => {
+    const now = performance.now();
+    const t0 = keyDownAt.get(e.code);
+    keyDownAt.delete(e.code);
+    if (t0 !== undefined) {
+      const d = now - t0;
+      if (d > 5 && d < 800) {
+        dwells.push(d);
+        if (dwells.length > 20) dwells.shift();
+      }
+    }
+    lastKeyUp = now;
+    if (dwells.length >= 3) {
+      const avgDwell = Math.round(dwells.reduce((a, b) => a + b, 0) / dwells.length);
+      const avgFlight = flights.length ? Math.round(flights.reduce((a, b) => a + b, 0) / flights.length) : 0;
+      state.typingCadence = avgFlight
+        ? `${avgDwell} ms key hold, ${avgFlight} ms gap`
+        : `${avgDwell} ms key hold`;
+      notify();
+    }
+  }, { passive: true });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      state.tabSwitches++;
+      notify(true);
+    }
+  });
+
+  addEventListener("blur", () => {
+    state.focusLosses++;
+    notify(true);
+  });
+
+  return state;
+}
+
+// ── Opt-In Permission-Gated Sandbox (ONLY runs when user explicitly clicks!) ──
+
+export async function runOptInProbe(kind) {
+  if (kind === "geolocation") {
+    if (!navigator.geolocation) return "Geolocation API unavailable here.";
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const c = pos.coords;
+          const parts = [
+            `${c.latitude.toFixed(5)}, ${c.longitude.toFixed(5)}`,
+            `±${Math.round(c.accuracy)} m`,
+          ];
+          if (c.altitude !== null) parts.push(`alt ${Math.round(c.altitude)} m`);
+          if (c.speed !== null && c.speed > 0) parts.push(`${(c.speed * 3.6).toFixed(1)} km/h`);
+          resolve(parts.join(" · "));
+        },
+        (err) => resolve(`Denied or failed (${err.message})`),
+        { enableHighAccuracy: true, timeout: 10000 }
+      );
+    });
+  }
+
+  if (kind === "localFonts") {
+    if (!window.queryLocalFonts) return "Local Font Access API not supported in this browser (Chromium desktop only).";
+    const fonts = await window.queryLocalFonts();
+    const families = [...new Set(fonts.map((f) => f.family))];
+    return `${fonts.length} font faces across ${families.length} families: ${families.slice(0, 12).join(", ")}${families.length > 12 ? ` (+${families.length - 12} more)` : ""}`;
+  }
+
+  if (kind === "multiScreen") {
+    if (!window.getScreenDetails) return "Window Management API not supported in this browser (Chromium desktop only).";
+    const details = await window.getScreenDetails();
+    return details.screens.map((sc, i) =>
+      `#${i + 1} ${sc.label || "Display"}: ${sc.width}×${sc.height} @${sc.devicePixelRatio}×${sc.isPrimary ? " (primary)" : ""}`
+    ).join(" · ");
+  }
+
+  if (kind === "mediaLabels") {
+    if (!navigator.mediaDevices?.getUserMedia) return "MediaDevices API unavailable.";
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const named = devices.filter((d) => d.label).map((d) => `${d.kind.replace("input", "").replace("output", " out")}: ${d.label}`);
+      return named.length ? named.join(" · ") : "Granted, no labeled devices returned.";
+    } finally {
+      stream?.getTracks().forEach((t) => t.stop());
+    }
+  }
+
+  if (kind === "clipboard") {
+    if (!navigator.clipboard?.readText) return "Clipboard readText unavailable here.";
+    const text = await navigator.clipboard.readText();
+    if (!text) return "Clipboard is empty (or non-text).";
+    return `${text.length} chars: "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`;
+  }
+
+  if (kind === "motion") {
+    if (typeof DeviceOrientationEvent?.requestPermission === "function") {
+      const res = await DeviceOrientationEvent.requestPermission();
+      if (res !== "granted") return `Permission ${res}.`;
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (msg) => {
+        if (done) return;
+        done = true;
+        removeEventListener("deviceorientation", onOrient);
+        resolve(msg);
+      };
+      const onOrient = (e) => {
+        if (e.alpha === null && e.beta === null && e.gamma === null) return;
+        finish(`Compass α=${Math.round(e.alpha || 0)}°, tilt β=${Math.round(e.beta || 0)}°, roll γ=${Math.round(e.gamma || 0)}°`);
+      };
+      addEventListener("deviceorientation", onOrient);
+      setTimeout(() => finish("No orientation sensor data received (typical on desktops)."), 1500);
+    });
+  }
+
+  return "Unknown probe.";
+}
+
+// ── Composite Fingerprint & Math / libm Signature ─────────────────────────────
 
 export function probeMathFingerprint() {
-  // Subtle libm / CPU floating-point differences across OSes and JS engines.
   const vals = [
     Math.tan(-1e300),
     Math.acos(0.123456789),
@@ -542,6 +965,8 @@ export function computeFingerprint(extra, screenNums) {
     extra.webgl?.hash,
     extra.audio?.hash,
     extra.fonts?.hash,
+    extra.emoji?.hash,
+    extra.domRectHash,
     mathHash,
     `${screenNums.width}x${screenNums.height}@${screenNums.scale}`,
     `${navigator.hardwareConcurrency || ""}/${navigator.deviceMemory || ""}`,
@@ -551,7 +976,6 @@ export function computeFingerprint(extra, screenNums) {
   ];
   const id = fastHash(parts.join("::")).slice(0, 12);
 
-  // Conservative rough identifying entropy estimate (bits) based on actually exposed surfaces.
   let bits = 0;
   if (navigator.userAgent) bits += 7;
   if (screenNums.width && screenNums.height) bits += 4.5;
@@ -559,11 +983,13 @@ export function computeFingerprint(extra, screenNums) {
   if (navigator.deviceMemory) bits += 1.5;
   if (Intl.DateTimeFormat().resolvedOptions().timeZone) bits += 3;
   if (extra.webgl?.renderer) bits += 6;
+  if (extra.webgl?.renderHash) bits += 2;
   if (extra.canvas?.hash && !extra.canvas?.randomized) bits += 5.5;
   if (extra.audio?.hash) bits += 3.5;
   if (extra.fonts?.count > 5) bits += 4.5;
   if (extra.speech?.count > 0) bits += 2.5;
   if (extra.hints?.model) bits += 3;
+  if (extra.sysColors?.accent) bits += 1.5;
   bits = Math.round(bits * 10) / 10;
 
   return { id, bits, mathHash };

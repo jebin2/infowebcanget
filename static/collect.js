@@ -1,18 +1,23 @@
 // Everything the browser reveals without asking the visitor, organized in groups.
 // Rows without a value are omitted; any probe that throws is skipped safely.
-import { identify } from "/device.js";
+import { aspectRatioLabel, identify } from "/device.js";
 import {
   computeFingerprint,
   probeAudio,
   probeCanvas,
+  probeDomRectHash,
+  probeEmojiMetrics,
   probeFonts,
+  probeIntegrity,
   probeKeyboardLayout,
+  probeLatencyJitter,
   probeLayoutMetrics,
   probeMediaCapabilities,
   probeMediaDevices,
   probePermissions,
   probeRefreshRate,
   probeSpeechVoices,
+  probeSystemColors,
   probeTimerPrecision,
   probeWasmFeatures,
   probeWebGL,
@@ -74,6 +79,13 @@ function getStatic() {
     "mediaSession" in navigator && "MediaSession",
   ].filter(Boolean);
 
+  let applePay = "";
+  try {
+    if (typeof window.ApplePaySession?.canMakePayments === "function") {
+      applePay = window.ApplePaySession.canMakePayments() ? "Available" : "API present";
+    }
+  } catch { /* skip */ }
+
   staticCache = {
     videoCodecs: vCodecs.join(", "),
     audioCodecs: aCodecs.join(", "),
@@ -82,6 +94,7 @@ function getStatic() {
     timerPrecision: probeTimerPrecision(),
     layout: probeLayoutMetrics(),
     jsEngine: detectJsEngine(),
+    applePay,
   };
   return staticCache;
 }
@@ -119,10 +132,12 @@ function listPresent(checks) {
   return checks.filter(([, ok]) => ok).map(([label]) => label).join(", ");
 }
 
-function consistencyCheck(extra, networkMeta, net) {
+function consistencyCheck(extra, integrity, networkMeta, net) {
   const flags = [];
   if (extra.canvas?.randomized) flags.push("Canvas noise (anti-fingerprinting)");
   if (extra.uaHashMismatch) flags.push("HTTP/JS User-Agent mismatch");
+  if (integrity.uaLies.length) flags.push(...integrity.uaLies);
+  if (integrity.tampered.length) flags.push(`Patched APIs: ${integrity.tampered.join(", ")}`);
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (net?.["Server time zone"] && browserTz && net["Server time zone"] !== browserTz) {
     flags.push(`Timezone differs from IP (${net["Server time zone"]} vs ${browserTz})`);
@@ -149,13 +164,15 @@ export function screenNumbers() {
   };
 }
 
-export function whoAmI(extra = {}, s = screenNumbers()) {
+export function whoAmI(extra = {}, s = screenNumbers(), st = getStatic()) {
   return identify({
     userAgent: navigator.userAgent,
     ...s,
     hints: extra.hints || null,
     gpu: extra.webgl?.renderer || "",
     brave: Boolean(extra.brave),
+    refreshRate: extra.refreshRate || 0,
+    safeAreaTop: st?.layout?.safeAreaTop || 0,
   });
 }
 
@@ -183,7 +200,7 @@ function gamepadsSummary() {
 
 const GROUPS = {
   Device: (ctx) => {
-    const { me, extra } = ctx;
+    const { me, extra, integrity, st } = ctx;
     const h = extra.hints;
     const mem = performance.memory;
     const arch = h?.architecture
@@ -197,9 +214,11 @@ const GROUPS = {
       ["Memory", () => navigator.deviceMemory && `${navigator.deviceMemory} GB or more`],
       ["Architecture", () => arch],
       ["JS heap limit", () => mem?.jsHeapSizeLimit && `${formatBytes(mem.jsHeapSizeLimit)} (${formatBytes(mem.usedJSHeapSize)} used)`],
+      ["Storage tier", () => integrity.storageInference],
       ["Battery", () => formatBattery(extra.battery)],
       ["Media hardware", () => extra.mediaDevices],
       ["Keyboard layout", () => extra.keyboard],
+      ["Apple Pay", () => st.applePay],
       ["Gamepads", () => gamepadsSummary()],
       ["Touch points", () => navigator.maxTouchPoints],
     ];
@@ -214,13 +233,14 @@ const GROUPS = {
       ? `${screen.orientation.type.replace("-", " ")} (${screen.orientation.angle}°)`
       : (matches("(orientation: portrait)") ? "Portrait" : "Landscape");
     const displayMode = firstMatch("display-mode", ["fullscreen", "standalone", "minimal-ui", "window-controls-overlay", "browser"]);
+    const availOrigin = (screen.availLeft || screen.availTop) ? `origin (${screen.availLeft || 0}, ${screen.availTop || 0})` : "";
     return [
-      ["Pixels", () => `${Math.round(s.width * s.scale)} × ${Math.round(s.height * s.scale)}`],
+      ["Pixels", () => `${Math.round(s.width * s.scale)} × ${Math.round(s.height * s.scale)} (${aspectRatioLabel(s.width, s.height)})`],
       ["Page units", () => `${s.width} × ${s.height}`],
       ["Scale", () => `${+s.scale.toFixed(3)}×`],
       ["Visible page", () => `${s.pageWidth} × ${s.pageHeight}`],
       ["Visual viewport", () => vv && `${Math.round(vv.width)} × ${Math.round(vv.height)} (${+vv.scale.toFixed(2)}× zoom)`],
-      ["Available screen", () => (screen.availWidth !== s.width || screen.availHeight !== s.height) && `${screen.availWidth} × ${screen.availHeight}`],
+      ["Available screen", () => (screen.availWidth !== s.width || screen.availHeight !== s.height) && `${screen.availWidth} × ${screen.availHeight}${availOrigin ? ` · ${availOrigin}` : ""}`],
       ["Taskbar / Dock", () => (dockW || dockH ? `${dockW} px wide, ${dockH} px tall` : "")],
       ["Window outer", () => (outerWidth && outerHeight ? `${outerWidth} × ${outerHeight}` : "")],
       ["Window position", () => (screenX !== 0 || screenY !== 0) && `(${screenX}, ${screenY})`],
@@ -247,8 +267,9 @@ const GROUPS = {
       ["Max viewport", () => gl?.maxViewport],
       ["Anti-aliasing", () => gl?.maxSamples],
       ["Anisotropic filter", () => gl?.maxAnisotropy],
-      ["WebGL extensions", () => gl?.extensions && `${gl.extensions} supported`],
+      ["WebGL extensions", () => (gl?.extensions ? `${gl.extensions} supported` : "")],
       ["Shader precision", () => gl?.precision],
+      ["3D render hash", () => gl?.renderHash],
       ["Software renderer", () => gl ? yesNo(gl.software) : ""],
     ];
   },
@@ -256,7 +277,7 @@ const GROUPS = {
   "Audio & Speech": (ctx) => {
     const a = ctx.extra.audio;
     return [
-      ["Sample rate", () => a?.sampleRate && `${a.sampleRate} Hz`],
+      ["Sample rate", () => (a?.sampleRate ? `${a.sampleRate} Hz` : "")],
       ["Max channels", () => (a?.maxChannels ? `${a.maxChannels} ch` : "")],
       ["Base latency", () => a?.baseLatencyMs !== undefined && `${a.baseLatencyMs} ms${a.outputLatencyMs ? ` (output ${a.outputLatencyMs} ms)` : ""}`],
       ["Audio fingerprint", () => a?.hash],
@@ -265,7 +286,7 @@ const GROUPS = {
   },
 
   Browser: (ctx) => {
-    const { me, extra, st } = ctx;
+    const { me, extra, st, integrity } = ctx;
     const nav = performance.getEntriesByType?.("navigation")?.[0];
     const brands = extra.hints?.fullVersionList
       ?.filter((b) => !/Not.?A.?Brand/i.test(b.brand))
@@ -277,6 +298,7 @@ const GROUPS = {
       ["JS engine", () => st.jsEngine],
       ["In-app browser", () => me.inApp],
       ["Full brands", () => brands],
+      ["Feature generation", () => integrity.featureGen],
       ["Platform", () => navigator.platform],
       ["Languages", () => (navigator.languages || [navigator.language]).join(", ")],
       ["Cookies", () => (navigator.cookieEnabled ? "Allowed" : "Blocked")],
@@ -292,7 +314,7 @@ const GROUPS = {
   },
 
   "Privacy & Fingerprint": (ctx) => {
-    const { extra, fp, networkMeta, net } = ctx;
+    const { extra, fp, integrity, networkMeta, net } = ctx;
     return [
       ["Composite ID", () => fp?.id && `#${fp.id}`],
       ["Estimated entropy", () => fp?.bits && `~${fp.bits} bits (1 in ${Math.round(2 ** Math.min(fp.bits, 30)).toLocaleString()}+)`],
@@ -301,13 +323,33 @@ const GROUPS = {
       ["WebGL hash", () => extra.webgl?.hash],
       ["Audio hash", () => extra.audio?.hash],
       ["Font hash", () => extra.fonts?.hash],
+      ["DOMRect hash", () => extra.domRectHash],
+      ["Emoji OS version", () => extra.emoji && `${extra.emoji.generation} (${extra.emoji.hash})`],
       ["Math / libm hash", () => fp?.mathHash],
+      ["OS accent colour", () => extra.sysColors?.summary],
+      ["Hardened profile", () => integrity.profiles],
+      ["Tampered APIs", () => integrity.tampered.length ? integrity.tampered.join(", ") : "None detected"],
       ["Global Privacy Control", () => yesNo(Boolean(navigator.globalPrivacyControl))],
       ["Do Not Track", () => yesNo(navigator.doNotTrack === "1")],
-      ["Brave Shields", () => extra.brave ? "Detected" : ""],
       ["Automated", () => yesNo(navigator.webdriver)],
-      ["Consistency", () => consistencyCheck(extra, networkMeta, net)],
+      ["Consistency", () => consistencyCheck(extra, integrity, networkMeta, net)],
       ["Permissions", () => extra.permissions],
+    ];
+  },
+
+  "Behavior (live)": (ctx) => {
+    const b = ctx.extra.behavior;
+    if (!b) return [];
+    const ptr = b.pointerType
+      ? `${b.pointerType}${b.pollingHz ? ` (~${b.pollingHz} Hz)` : ""}`
+      : "Move pointer to sample";
+    return [
+      ["Pointer & rate", () => ptr],
+      ["Stylus", () => b.stylus],
+      ["Scroll signature", () => b.scrollStyle || "Scroll to detect wheel vs trackpad"],
+      ["Typing cadence", () => b.typingCadence || "Type in filter to sample timing"],
+      ["Tab switches", () => b.tabSwitches > 0 ? `${b.tabSwitches} hidden` : "0 (still active)"],
+      ["Focus losses", () => b.focusLosses > 0 ? `${b.focusLosses}` : "0"],
     ];
   },
 
@@ -381,6 +423,7 @@ const GROUPS = {
     return [
       ["Video codecs", () => st.videoCodecs],
       ["Hardware decode", () => extra.mediaCaps?.hardwareDecode],
+      ["HDR video decode", () => extra.mediaCaps?.hdrDecode],
       ["Audio codecs", () => st.audioCodecs],
       ["Image export", () => extra.canvas?.imageFormats],
       ["DRM systems", () => extra.mediaCaps?.drm],
@@ -477,7 +520,7 @@ export function clientNetwork(extra = {}, networkMeta = {}) {
   const raw = {
     "Online": yesNo(navigator.onLine),
     "Browser protocol": protoMap[nav?.nextHopProtocol] || nav?.nextHopProtocol || "",
-    "Server latency": networkMeta.rttMs !== undefined ? `${networkMeta.rttMs} ms` : "",
+    "Server latency": extra.jitter?.summary || (networkMeta.rttMs !== undefined ? `${networkMeta.rttMs} ms` : ""),
     "Page load": timingParts.join(", "),
     "Connection": connType,
     "Downlink": c?.downlink ? `~${c.downlink} Mbps` : "",
@@ -493,10 +536,13 @@ export async function collectSlow(onUpdate, limitMs = 1500) {
   const extra = {};
   const emit = () => { if (typeof onUpdate === "function") onUpdate(extra); };
 
-  // Fast synchronous probes first (<15ms total).
+  // Fast synchronous probes first (<20ms total).
   try { extra.webgl = probeWebGL(); } catch { /* skip */ }
   try { extra.canvas = probeCanvas(); } catch { /* skip */ }
   try { extra.fonts = probeFonts(); } catch { /* skip */ }
+  try { extra.emoji = probeEmojiMetrics(); } catch { /* skip */ }
+  try { extra.sysColors = probeSystemColors(); } catch { /* skip */ }
+  try { extra.domRectHash = probeDomRectHash(); } catch { /* skip */ }
   emit();
 
   const asyncProbes = {
@@ -522,6 +568,7 @@ export async function collectSlow(onUpdate, limitMs = 1500) {
     webrtc: () => probeWebRTC(),
     keyboard: () => probeKeyboardLayout(),
     webxr: () => probeWebXR(),
+    jitter: () => probeLatencyJitter(3),
     refreshRate: () => probeRefreshRate(),
   };
 
@@ -547,10 +594,11 @@ export async function verifyUaHash(serverUaHash) {
 // {group: {label: value}}
 export function collect(extra = {}, networkMeta = {}, net = {}) {
   const s = screenNumbers();
-  const me = whoAmI(extra, s);
   const st = getStatic();
+  const me = whoAmI(extra, s, st);
   const fp = computeFingerprint(extra, s);
-  const ctx = { s, me, st, extra, fp, networkMeta, net };
+  const integrity = probeIntegrity(me, extra);
+  const ctx = { s, me, st, extra, fp, integrity, networkMeta, net };
   const result = {};
   for (const [title, rows] of Object.entries(GROUPS)) {
     const group = {};
@@ -569,6 +617,7 @@ export function collect(extra = {}, networkMeta = {}, net = {}) {
 // Builds a Floater-safe report guaranteed to fit within server.py validation limits.
 export function floaterReport(extra = {}) {
   const details = collect(extra);
+  delete details["Behavior (live)"];
   for (const rows of Object.values(details)) {
     for (const [k, v] of Object.entries(rows)) {
       if (v.length > 390) rows[k] = v.slice(0, 387) + "...";
@@ -576,11 +625,10 @@ export function floaterReport(extra = {}) {
   }
   const report = { ...screenNumbers(), details };
   const enc = new TextEncoder();
-  // Trim long values if ever approaching the 16 KB server cap.
   if (enc.encode(JSON.stringify(report)).length > 15500) {
     for (const rows of Object.values(report.details)) {
       for (const [k, v] of Object.entries(rows)) {
-        if (v.length > 160) rows[k] = v.slice(0, 157) + "...";
+        if (v.length > 140) rows[k] = v.slice(0, 137) + "...";
       }
     }
   }

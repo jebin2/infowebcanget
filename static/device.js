@@ -16,6 +16,15 @@ const IPHONES = {
   "402x874@3": "iPhone 17, 17 Pro or 16 Pro",
   "440x956@3": "iPhone 17 Pro Max or 16 Pro Max",
   "420x912@3": "iPhone Air",
+  "320x693@3": "iPhone (Display Zoom: 375–393 pt class)",
+};
+
+// When refreshRate (ProMotion 120Hz vs 60Hz) is known, narrow down models that share a screen size.
+const IPHONE_PROMOTION_SPLIT = {
+  "390x844@3": { pro: "iPhone 13 Pro (120 Hz)", base: "iPhone 14, 13, 12, 12 Pro or 16e" },
+  "428x926@3": { pro: "iPhone 13 Pro Max (120 Hz)", base: "iPhone 14 Plus or 12 Pro Max" },
+  "393x852@3": { pro: "iPhone 15 Pro or 14 Pro (120 Hz)", base: "iPhone 16 or 15 (60 Hz)" },
+  "430x932@3": { pro: "iPhone 15 Pro Max or 14 Pro Max (120 Hz)", base: "iPhone 16 Plus or 15 Plus (60 Hz)" },
 };
 
 // iPads also omit model names, so logical resolution + scale narrows them down.
@@ -59,8 +68,31 @@ function screenKey(width, height, scale) {
   return `${short}x${long}@${Math.round(scale * 100) / 100}`;
 }
 
-export function iphoneModel(width, height, scale) {
-  return IPHONES[screenKey(width, height, scale)] || "";
+export function iphoneModel(width, height, scale, { refreshRate = 0, safeAreaTop = 0 } = {}) {
+  const key = screenKey(width, height, scale);
+  const split = IPHONE_PROMOTION_SPLIT[key];
+  let model = IPHONES[key] || "";
+  if (split && refreshRate) {
+    if (refreshRate >= 90) model = split.pro;
+    else if (refreshRate <= 70) model = split.base;
+  }
+  if (model && safeAreaTop >= 54 && !/Dynamic Island|17|16|15|14 Pro|Air/.test(model)) {
+    model += " (Dynamic Island)";
+  }
+  return model;
+}
+
+export function aspectRatioLabel(width, height) {
+  if (!width || !height) return "";
+  const ratio = Math.max(width, height) / Math.min(width, height);
+  const known = [
+    [1.333, "4:3"], [1.5, "3:2"], [1.6, "16:10"], [1.778, "16:9"],
+    [2.0, "18:9"], [2.165, "19.5:9"], [2.222, "20:9"], [2.333, "21:9"], [2.389, "21:9"], [3.556, "32:9"],
+  ];
+  for (const [target, label] of known) {
+    if (Math.abs(ratio - target) < 0.045) return label;
+  }
+  return `${ratio.toFixed(2)}:1`;
 }
 
 export function ipadModel(width, height, scale) {
@@ -131,8 +163,8 @@ function linuxDistro(ua) {
   return "Linux";
 }
 
-// {device, system, browser, engine, inApp} from UA, screen, touch points and optional high-entropy hints/gpu.
-export function identify({ userAgent: ua = "", touchPoints = 0, width = 0, height = 0, scale = 1, hints = null, gpu = "", brave = false }) {
+// {device, system, browser, engine, inApp} from UA, screen, touch points and optional high-entropy hints/gpu/display.
+export function identify({ userAgent: ua = "", touchPoints = 0, width = 0, height = 0, scale = 1, hints = null, gpu = "", brave = false, refreshRate = 0, safeAreaTop = 0 }) {
   const find = (pattern) => (ua.match(pattern) || [])[1] || "";
   const browser = browserName(find, ua, { hints, brave });
   const engine = engineName(ua);
@@ -152,7 +184,7 @@ export function identify({ userAgent: ua = "", touchPoints = 0, width = 0, heigh
     return { device: "Nintendo Switch", system: "Switch OS", browser, engine, inApp };
   }
   if (/iPhone|iPod/.test(ua)) {
-    return { device: iphoneModel(width, height, scale) || "iPhone", system: iosVersion(find, "iOS"), browser, engine, inApp };
+    return { device: iphoneModel(width, height, scale, { refreshRate, safeAreaTop }) || "iPhone", system: iosVersion(find, "iOS"), browser, engine, inApp };
   }
   // iPads claim to be Macs, but no Mac has a touch screen.
   if (/iPad/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1)) {

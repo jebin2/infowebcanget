@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { engineName, identify, inAppBrowser, ipadModel, iphoneModel } from "../static/device.js";
+import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel } from "../static/device.js";
 import { fastHash, probeMathFingerprint } from "../static/probes.js";
 
 const IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
@@ -9,6 +9,16 @@ test("iPhone model from the screen, in either direction", () => {
   assert.match(iphoneModel(375, 667, 2), /SE \(2nd or 3rd gen\)/);
   assert.equal(iphoneModel(667, 375, 2), iphoneModel(375, 667, 2));
   assert.equal(iphoneModel(1, 2, 3), "");
+  assert.match(iphoneModel(393, 852, 3, { refreshRate: 120 }), /15 Pro or 14 Pro \(120 Hz\)/);
+  assert.match(iphoneModel(393, 852, 3, { refreshRate: 60 }), /16 or 15 \(60 Hz\)/);
+  assert.match(iphoneModel(320, 693, 3), /Display Zoom/);
+});
+
+test("aspect ratio labels", () => {
+  assert.equal(aspectRatioLabel(1920, 1080), "16:9");
+  assert.equal(aspectRatioLabel(1440, 900), "16:10");
+  assert.equal(aspectRatioLabel(393, 852), "19.5:9");
+  assert.equal(aspectRatioLabel(3440, 1440), "21:9");
 });
 
 test("iPad model from the screen, in either direction", () => {
