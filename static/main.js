@@ -157,7 +157,7 @@ function show() {
   const diffLookup = new Map();
   if (diffList) {
     for (const c of diffList) diffLookup.set(`${c.group}::${c.label}`, c);
-    const pill = element("span", `${diffList.length} diff${diffList.length === 1 ? "" : "s"} vs snapshot`);
+    const pill = element("span", `${diffList.length} change${diffList.length === 1 ? "" : "s"}`);
     pill.className = diffList.length ? "stat-warn" : "";
     statItems.push(pill);
   }
@@ -211,7 +211,7 @@ function show() {
       }
       const diff = diffLookup.get(`${title}::${label}`);
       if (diff) {
-        const note = element("div", diff.before === undefined ? "New since snapshot" : `Was: ${diff.before}`);
+        const note = element("div", diff.before === undefined ? "New" : `Was: ${diff.before}`);
         note.className = "diff-note";
         dd.append(note);
       }
@@ -309,10 +309,10 @@ const snapBtn = byId("snapshot");
 snapBtn.addEventListener("click", () => {
   if (baselineSnapshot) {
     baselineSnapshot = null;
-    snapBtn.textContent = "Pin snapshot";
+    snapBtn.textContent = "Track changes";
   } else {
     baselineSnapshot = everything();
-    snapBtn.textContent = "Clear snapshot";
+    snapBtn.textContent = "Stop comparing";
   }
   scheduleRender();
 });
@@ -330,7 +330,7 @@ byId("diff-run").addEventListener("click", () => {
     const parsed = JSON.parse(byId("diff-input").value);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected a JSON object.");
     baselineSnapshot = parsed;
-    snapBtn.textContent = "Clear snapshot";
+    snapBtn.textContent = "Stop comparing";
     const changes = computeDiff(everything(), parsed);
     if (!changes.length) {
       out.textContent = "Identical! No differences found vs pasted JSON.";
@@ -451,7 +451,7 @@ addEventListener("keydown", (e) => {
   }
 });
 
-// Start passive live behavioral tracker (zero permission, never stores key values).
+// Start passive live behavioral tracker (zero permission, keeps only the last key).
 extra.behavior = createBehaviorTracker((b) => {
   extra.behavior = b;
   scheduleRender();

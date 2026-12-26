@@ -345,6 +345,9 @@ const GROUPS = {
       : "Move pointer to sample";
     return [
       ["Pointer & rate", () => ptr],
+      ["Pointer position", () => b.position || "Move the pointer, or touch the screen"],
+      ["Last click or tap", () => b.lastClick || "Click or tap anywhere"],
+      ["Last key pressed", () => b.lastKey || "Press any key (only the last one is kept)"],
       ["Stylus", () => b.stylus],
       ["Scroll signature", () => b.scrollStyle || "Scroll to detect wheel vs trackpad"],
       ["Typing cadence", () => b.typingCadence || "Type in filter to sample timing"],

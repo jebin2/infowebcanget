@@ -771,11 +771,14 @@ export function probeCpuTier() {
   });
 }
 
-// ── Live Passive Behavioral Tracker (Zero Permission, Never Stores Keys!) ─────
+// ── Live Passive Behavioral Tracker (Zero Permission, Keeps Only the Last Key!) ─
 
 export function createBehaviorTracker(onUpdate) {
   const state = {
     pointerType: "",
+    position: "",
+    lastClick: "",
+    lastKey: "",
     pollingHz: 0,
     stylus: "",
     scrollStyle: "",
@@ -786,6 +789,8 @@ export function createBehaviorTracker(onUpdate) {
   const ptrDeltas = [];
   let lastPtrTime = 0;
   let lastEmit = 0;
+  let clicks = 0;
+  let later = 0;
   const keyDownAt = new Map();
   const dwells = [];
   const flights = [];
@@ -793,13 +798,31 @@ export function createBehaviorTracker(onUpdate) {
 
   const notify = (force = false) => {
     const now = performance.now();
-    if (!force && now - lastEmit < 350) return;
+    if (!force && now - lastEmit < 150) {
+      // Show the last change too, so the position is right once the pointer stops.
+      later ||= setTimeout(() => notify(true), 150);
+      return;
+    }
+    clearTimeout(later);
+    later = 0;
     lastEmit = now;
     onUpdate({ ...state });
   };
 
+  // From the page's top-left corner, and from the screen's.
+  const where = (e) => `${Math.round(e.clientX)}, ${Math.round(e.clientY)} on page · ${Math.round(e.screenX)}, ${Math.round(e.screenY)} on screen`;
+
+  addEventListener("pointerdown", (e) => {
+    state.pointerType = e.pointerType || state.pointerType;
+    state.position = where(e);
+    const what = e.pointerType === "mouse" ? ["Left", "Middle", "Right", "Back", "Forward"][e.button] || "Other" : "Tap";
+    state.lastClick = `${what} at ${where(e)} (${++clicks} so far)`;
+    notify(true);
+  }, { passive: true });
+
   addEventListener("pointermove", (e) => {
     state.pointerType = e.pointerType || state.pointerType;
+    state.position = where(e);
     if (e.pointerType === "pen") {
       state.stylus = `pressure ${e.pressure.toFixed(2)}, tilt (${e.tiltX}°, ${e.tiltY}°)`;
     }
@@ -834,7 +857,13 @@ export function createBehaviorTracker(onUpdate) {
   addEventListener("keydown", (e) => {
     if (e.repeat) return;
     const now = performance.now();
-    // Key code is used only as a transient pairing key and never logged or displayed.
+    // Only the last key is kept, to show it. Phone keyboards often hide which one it was.
+    const key = e.key === " " ? "Space" : e.key;
+    const hidden = !key || key === "Unidentified" || key === "Process";
+    const held = [["Control", e.ctrlKey], ["Alt", e.altKey], ["Shift", e.shiftKey], ["Meta", e.metaKey]]
+      .filter(([name, down]) => down && name !== key).map(([name]) => name);
+    state.lastKey = hidden ? "Pressed, but the keyboard hides which" : [...held, key].join(" + ") + (e.code ? ` (${e.code})` : "");
+    notify(true);
     keyDownAt.set(e.code, now);
     if (lastKeyUp > 0 && now - lastKeyUp < 1500) {
       flights.push(now - lastKeyUp);
