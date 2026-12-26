@@ -23,7 +23,7 @@
 //	POST /new/picture     -> the same, for a page that sends one picture pasted into it.
 //	                         Its result has "picture", a JPEG or PNG in base64, and is deleted once read.
 //
-// Both are kept in memory only: reports until read, and everything for five minutes at most.
+// All of it is kept in memory only: reports and pictures until read, and everything for five minutes at most.
 // Visits to the front page are not kept or logged at all. The page is built into the program.
 package main
 
