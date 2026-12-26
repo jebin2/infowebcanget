@@ -1,7 +1,7 @@
 // Renders what collect.js and /me reveal progressively, supports live behavior tracking,
 // inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
 import { clientNetwork, collect, collectSlow, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
-import { createBehaviorTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, runAllOptInProbes, runOptInProbe } from "/probes.js";
+import { createBehaviorTracker, createPressureTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, runAllOptInProbes, runOptInProbe } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
 const oneTime = /^\/[a-z]{6}$/.test(location.pathname);
@@ -16,8 +16,8 @@ const CF_POPS = {
 
 const MONO_LABELS = new Set([
   "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
-  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint",
-  "Your address", "Full description", "Approximate coordinates", "OS accent colour",
+  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint", "Header-order hash",
+  "Your address", "Reverse DNS", "Full description", "Approximate coordinates", "OS accent colour",
 ]);
 
 let regionNames = null;
@@ -290,6 +290,21 @@ byId("copy-json").addEventListener("click", () => {
   copyWithFeedback(byId("copy-json"), JSON.stringify(everything(), null, 2), "Copy JSON");
 });
 
+byId("download-json")?.addEventListener("click", () => {
+  const data = everything();
+  const deviceSlug = (data.Device?.["Likely device"] || "device").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32) || "device";
+  const stamp = new Date().toISOString().slice(0, 10);
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `infowebcanget-${deviceSlug}-${stamp}.json`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 const snapBtn = byId("snapshot");
 snapBtn.addEventListener("click", () => {
   if (baselineSnapshot) {
@@ -439,6 +454,12 @@ addEventListener("keydown", (e) => {
 // Start passive live behavioral tracker (zero permission, never stores key values).
 extra.behavior = createBehaviorTracker((b) => {
   extra.behavior = b;
+  scheduleRender();
+});
+
+// Observe live CPU pressure when supported by the browser (zero permission).
+createPressureTracker((state) => {
+  extra.cpuPressure = state;
   scheduleRender();
 });
 

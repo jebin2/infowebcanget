@@ -5,6 +5,7 @@ import {
   computeFingerprint,
   probeAudio,
   probeCanvas,
+  probeCpuTier,
   probeDomRectHash,
   probeEmojiMetrics,
   probeFonts,
@@ -203,6 +204,8 @@ const GROUPS = {
       ["System", () => me.system],
       ["Form factor", () => h?.formFactors?.length ? h.formFactors.join(", ") : (h?.mobile !== undefined ? (h.mobile ? "Mobile" : "Desktop") : "")],
       ["Processor cores", () => navigator.hardwareConcurrency],
+      ["CPU speed tier", () => extra.cpuTier],
+      ["CPU pressure", () => extra.cpuPressure],
       ["Memory", () => navigator.deviceMemory && `${navigator.deviceMemory} GB or more`],
       ["Architecture", () => arch],
       ["JS heap limit", () => mem?.jsHeapSizeLimit && `${formatBytes(mem.jsHeapSizeLimit)} (${formatBytes(mem.usedJSHeapSize)} used)`],
@@ -566,6 +569,7 @@ export async function collectSlow(onUpdate, limitMs = 1500) {
     keyboard: () => probeKeyboardLayout(),
     webxr: () => probeWebXR(),
     jitter: () => probeLatencyJitter(3),
+    cpuTier: () => probeCpuTier(),
     refreshRate: () => probeRefreshRate(),
   };
 

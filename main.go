@@ -3,6 +3,7 @@
 //	GET  /                -> the page (with server-rendered <noscript> telemetry)
 //	GET  /me              -> what only the server can see: address, country, headers, protocol
 //	GET  /myinfo          -> the same as readable lines, for curl
+//	GET  /ip              -> bare client IP address, for scripts
 //	GET  /ping            -> 204 No Content for lightweight latency/jitter measurement
 //
 // Tools such as Floater can also use one-time addresses, to read a report from another device:
@@ -11,6 +12,7 @@
 //	GET  /<code>          -> the page                the phone opens it
 //	POST /<code>          <- the report              the page sends it
 //	GET  /result/<code>   -> {"opened", "report"}    the tool reads it, with the secret in X-Secret
+//	                         Optional ?wait=1..60 (and &after=N for taps) blocks until new data arrives.
 //
 //	POST /new/taps        -> the same, for a page that reports where it is tapped instead.
 //	                         Its result has "taps", a growing list, and can be read again and again.
@@ -22,6 +24,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -40,11 +43,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os/signal"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -221,12 +226,18 @@ func readReport(body []byte) (*report, error) {
 
 // tap is where the pointer test was tapped, in page units, with the sizes needed to make sense of it.
 type tap struct {
-	X          *float64 `json:"x"`
-	Y          *float64 `json:"y"`
-	PageWidth  *float64 `json:"pageWidth"`
-	PageHeight *float64 `json:"pageHeight"`
-	Width      *float64 `json:"width"`
-	Height     *float64 `json:"height"`
+	X             *float64 `json:"x"`
+	Y             *float64 `json:"y"`
+	PageWidth     *float64 `json:"pageWidth"`
+	PageHeight    *float64 `json:"pageHeight"`
+	Width         *float64 `json:"width"`
+	Height        *float64 `json:"height"`
+	Scale         *float64 `json:"scale,omitempty"`
+	PointerType   string   `json:"pointerType,omitempty"`
+	Pressure      *float64 `json:"pressure,omitempty"`
+	ContactWidth  *float64 `json:"contactWidth,omitempty"`
+	ContactHeight *float64 `json:"contactHeight,omitempty"`
+	TimeMs        *float64 `json:"t,omitempty"`
 }
 
 func readTap(body []byte) (*tap, error) {
@@ -237,6 +248,17 @@ func readTap(body []byte) (*tap, error) {
 	if !allGood(t.X, t.Y, t.PageWidth, t.PageHeight, t.Width, t.Height) {
 		return nil, errors.New("a number is missing or out of range")
 	}
+	for _, opt := range []struct {
+		v   *float64
+		max float64
+	}{
+		{t.Scale, 100}, {t.Pressure, 10}, {t.ContactWidth, 10000}, {t.ContactHeight, 10000}, {t.TimeMs, 1e9},
+	} {
+		if opt.v != nil && (*opt.v < 0 || *opt.v >= opt.max) {
+			return nil, errors.New("optional field out of range")
+		}
+	}
+	t.PointerType = cleanText(t.PointerType, 20)
 	return &t, nil
 }
 
@@ -258,6 +280,7 @@ type session struct {
 	opened          bool
 	report          *report
 	taps            []*tap
+	changed         chan struct{}
 }
 
 // kind is which page a code opens.
@@ -303,8 +326,28 @@ func (s *sessions) create(visitor string, what kind) (code, secret string, ok bo
 		code = randomCode()
 	}
 	secret = randomSecret()
-	s.live[code] = &session{visitor: visitor, secret: secret, made: s.clock(), kind: what}
+	s.live[code] = &session{visitor: visitor, secret: secret, made: s.clock(), kind: what, changed: make(chan struct{})}
 	return code, secret, true
+}
+
+func (s *sessions) notify(one *session) {
+	close(one.changed)
+	one.changed = make(chan struct{})
+}
+
+func (s *sessions) sweep(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.lock.Lock()
+			s.forgetOld()
+			s.lock.Unlock()
+		}
+	}
 }
 
 func (s *sessions) open(code string) (what kind, ok bool) {
@@ -336,6 +379,7 @@ func (s *sessions) tap(code string, t *tap) bool {
 		return false
 	}
 	one.taps = append(one.taps, t)
+	s.notify(one)
 	return true
 }
 
@@ -348,21 +392,52 @@ func (s *sessions) report(code string, r *report) bool {
 		return false
 	}
 	one.report = r
+	s.notify(one)
 	return true
 }
 
 // result needs the secret, and deletes the session once it hands out the report.
 func (s *sessions) result(code, secret string) (result, bool) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	one := s.find(code)
-	if one == nil || subtle.ConstantTimeCompare([]byte(one.secret), []byte(secret)) != 1 {
-		return result{}, false
+	return s.waitResult(context.Background(), code, secret, 0, 0)
+}
+
+// waitResult returns immediately when new data is ready or wait <= 0; otherwise blocks up to wait.
+func (s *sessions) waitResult(ctx context.Context, code, secret string, wait time.Duration, after int) (result, bool) {
+	var timer *time.Timer
+	var deadline <-chan time.Time
+	if wait > 0 {
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		deadline = timer.C
 	}
-	if one.report != nil {
-		delete(s.live, code)
+	for {
+		s.lock.Lock()
+		one := s.find(code)
+		if one == nil || subtle.ConstantTimeCompare([]byte(one.secret), []byte(secret)) != 1 {
+			s.lock.Unlock()
+			return result{}, false
+		}
+		ready := (one.kind == wantsReport && one.report != nil) ||
+			(one.kind == wantsTaps && len(one.taps) > after)
+		if ready || wait <= 0 {
+			out := result{one.opened, one.report, slices.Clone(one.taps)}
+			if one.report != nil {
+				delete(s.live, code)
+			}
+			s.lock.Unlock()
+			return out, true
+		}
+		ch := one.changed
+		s.lock.Unlock()
+
+		select {
+		case <-ch:
+		case <-deadline:
+			wait = 0
+		case <-ctx.Done():
+			wait = 0
+		}
 	}
-	return result{one.opened, one.report, slices.Clone(one.taps)}, true
 }
 
 func (s *sessions) find(code string) *session {
@@ -379,10 +454,23 @@ func (s *sessions) forgetOld() {
 	}
 }
 
+var (
+	lettersCount = big.NewInt(int64(len(letters)))
+	gzipPool     = sync.Pool{
+		New: func() any {
+			w, err := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+			if err != nil {
+				panic(err)
+			}
+			return w
+		},
+	}
+)
+
 func randomCode() string {
 	code := make([]byte, codeLength)
 	for i := range code {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(letters))))
+		n, err := rand.Int(rand.Reader, lettersCount)
 		if err != nil {
 			panic(err)
 		}
@@ -457,14 +545,214 @@ func zip(data []byte, level int) []byte {
 	return out.Bytes()
 }
 
+// zipPooled reuses default-level gzip writers to avoid ~800 KB flate allocations per request.
+func zipPooled(data []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(data) / 2)
+	w := gzipPool.Get().(*gzip.Writer)
+	w.Reset(&out)
+	w.Write(data) // a bytes.Buffer never fails
+	w.Close()
+	w.Reset(io.Discard)
+	gzipPool.Put(w)
+	return out.Bytes()
+}
+
+// ── Wire HTTP header-order fingerprint & PTR reverse DNS ──────────────────────
+
+type headerStateKey struct{}
+
+type connHeaderState struct {
+	mu        sync.Mutex
+	capturing bool
+	lineDone  bool
+	line      []byte
+	names     []string
+	latest    string
+}
+
+func newConnHeaderState() *connHeaderState {
+	return &connHeaderState{capturing: true}
+}
+
+func (c *connHeaderState) arm() {
+	c.mu.Lock()
+	c.capturing = true
+	c.lineDone = false
+	c.line = c.line[:0]
+	c.names = c.names[:0]
+	c.mu.Unlock()
+}
+
+func (c *connHeaderState) hash() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.latest
+}
+
+func (c *connHeaderState) feed(buf []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.capturing {
+		return
+	}
+	for _, b := range buf {
+		if b == '\r' {
+			continue
+		}
+		if b != '\n' {
+			if len(c.line) < 256 {
+				c.line = append(c.line, b)
+			}
+			continue
+		}
+		if !c.lineDone {
+			// Skip HTTP request line (e.g. "GET /me HTTP/1.1").
+			c.lineDone = true
+			c.line = c.line[:0]
+			continue
+		}
+		if len(c.line) == 0 {
+			// End of header block.
+			if len(c.names) > 0 {
+				sum := sha256.Sum256([]byte(strings.Join(c.names, ",")))
+				c.latest = fmt.Sprintf("%s (%d headers)", hex.EncodeToString(sum[:])[:12], len(c.names))
+			} else {
+				c.latest = ""
+			}
+			c.capturing = false
+			return
+		}
+		if colon := bytes.IndexByte(c.line, ':'); colon > 0 && len(c.names) < 128 {
+			name := string(bytes.TrimSpace(c.line[:colon]))
+			if !strings.HasPrefix(strings.ToLower(name), "cf-") {
+				c.names = append(c.names, name)
+			}
+		}
+		c.line = c.line[:0]
+	}
+}
+
+type headerTrackConn struct {
+	net.Conn
+	state *connHeaderState
+}
+
+func (c *headerTrackConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.state.feed(p[:n])
+	}
+	return n, err
+}
+
+type headerOrderListener struct {
+	net.Listener
+}
+
+func (l headerOrderListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &headerTrackConn{Conn: c, state: newConnHeaderState()}, nil
+}
+
+func headerOrderHash(r *http.Request) string {
+	if st, ok := r.Context().Value(headerStateKey{}).(*connHeaderState); ok && st != nil {
+		return st.hash()
+	}
+	return ""
+}
+
+// RFC 5737 & RFC 3849 documentation ranges (never perform reverse DNS on these).
+var docPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+func isPublicIP(address string) bool {
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	for _, p := range docPrefixes {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+type ptrEntry struct {
+	host    string
+	expires time.Time
+}
+
+type ptrCache struct {
+	clock  func() time.Time
+	lookup func(context.Context, string) ([]string, error)
+	mu     sync.Mutex
+	items  map[string]ptrEntry
+}
+
+func newPTRCache(clock func() time.Time) *ptrCache {
+	return &ptrCache{
+		clock:  clock,
+		lookup: net.DefaultResolver.LookupAddr,
+		items:  map[string]ptrEntry{},
+	}
+}
+
+func (p *ptrCache) get(ctx context.Context, ip string) string {
+	if p == nil || !isPublicIP(ip) {
+		return ""
+	}
+	now := p.clock()
+	p.mu.Lock()
+	if entry, ok := p.items[ip]; ok && now.Before(entry.expires) {
+		p.mu.Unlock()
+		return entry.host
+	}
+	p.mu.Unlock()
+
+	lookupCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	names, err := p.lookup(lookupCtx, ip)
+	host := ""
+	if err == nil && len(names) > 0 {
+		host = cleanText(strings.TrimSuffix(names[0], "."), 120)
+	}
+
+	p.mu.Lock()
+	if len(p.items) >= 512 {
+		for k, v := range p.items {
+			if !now.Before(v.expires) || len(p.items) >= 512 {
+				delete(p.items, k)
+			}
+		}
+	}
+	p.items[ip] = ptrEntry{host: host, expires: now.Add(10 * time.Minute)}
+	p.mu.Unlock()
+	return host
+}
+
 // ── What the server sees of a visitor ─────────────────────────────────────────
 
 func visitor(r *http.Request) string {
 	// Behind Cloudflare every visitor comes from the tunnel; this header tells them apart.
-	if address := r.Header.Get("CF-Connecting-IP"); address != "" {
+	if address := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); address != "" {
 		return address
 	}
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return strings.Trim(r.RemoteAddr, "[]")
+	}
 	return host
 }
 
@@ -507,7 +795,7 @@ func describeProtocol(r *http.Request) string {
 }
 
 // visitorDetails holds only what the visitor's own request says. Cloudflare adds location and data centre.
-func visitorDetails(r *http.Request) rows {
+func (s *site) visitorDetails(r *http.Request) rows {
 	header := func(name string, longest int) string { return cleanText(r.Header.Get(name), longest) }
 
 	ip := cleanText(visitor(r), 120)
@@ -551,6 +839,7 @@ func visitorDetails(r *http.Request) rows {
 	for _, one := range (rows{
 		{"Your address", ip},
 		{"IP version", describeIP(ip)},
+		{"Reverse DNS", s.ptr.get(r.Context(), ip)},
 		{"ASN / Network", asn},
 		{"Country", header("CF-IPCountry", 20)},
 		{"Continent", header("CF-IPContinent", 20)},
@@ -564,6 +853,7 @@ func visitorDetails(r *http.Request) rows {
 		{"TLS", strings.Join(tls, " · ")},
 		{"Compression", header("Accept-Encoding", 100)},
 		{"Preferred languages", header("Accept-Language", 200)},
+		{"Header-order hash", headerOrderHash(r)},
 		{"Privacy signal (HTTP)", strings.Join(privacy, ", ")},
 		{"Client hints (HTTP)", cleanText(strings.Join(hints, "; "), 380)},
 		{"Fetch metadata", strings.Join(fetch, ", ")},
@@ -575,8 +865,8 @@ func visitorDetails(r *http.Request) rows {
 	return found
 }
 
-func visitorLines(r *http.Request) string {
-	all := visitorDetails(r)
+func (s *site) visitorLines(r *http.Request) string {
+	all := s.visitorDetails(r)
 	if agent := cleanText(r.UserAgent(), 300); agent != "" {
 		all = append(all, row{"Browser or tool", agent})
 	}
@@ -593,8 +883,8 @@ func visitorLines(r *http.Request) string {
 }
 
 // noscriptBlock shows what is visible even with JavaScript off.
-func noscriptBlock(r *http.Request) string {
-	all := visitorDetails(r)
+func (s *site) noscriptBlock(r *http.Request) string {
+	all := s.visitorDetails(r)
 	if agent := cleanText(r.UserAgent(), 300); agent != "" {
 		all = append(all, row{"User-Agent (HTTP)", agent})
 	}
@@ -612,6 +902,7 @@ func noscriptBlock(r *http.Request) string {
 
 type site struct {
 	sessions   *sessions
+	ptr        *ptrCache
 	static     map[string]asset
 	pageTop    string
 	pageBottom string
@@ -634,10 +925,13 @@ func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
 	// Pages are shown at their own addresses only.
 	delete(static, "/index.html")
 	delete(static, "/taps.html")
-	return &site{newSessions(clock), static, top, bottom, taps}, nil
+	return &site{newSessions(clock), newPTRCache(clock), static, top, bottom, taps}, nil
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if st, ok := r.Context().Value(headerStateKey{}).(*connHeaderState); ok && st != nil {
+		defer st.arm()
+	}
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -670,6 +964,9 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Server-Time", now)
 		w.WriteHeader(http.StatusNoContent)
 		return
+	case "/ip":
+		answerText(w, r, http.StatusOK, cleanText(visitor(r), 120)+"\n")
+		return
 	case "/me":
 		w.Header().Set("X-Server-Time", now)
 		w.Header().Set("Accept-CH", acceptCH)
@@ -677,14 +974,27 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 			sum := sha256.Sum256([]byte(agent))
 			w.Header().Set("X-UA-Hash", hex.EncodeToString(sum[:])[:16])
 		}
-		answerJSON(w, r, visitorDetails(r))
+		answerJSON(w, r, s.visitorDetails(r))
 		return
 	case "/myinfo":
-		answerText(w, r, http.StatusOK, visitorLines(r))
+		answerText(w, r, http.StatusOK, s.visitorLines(r))
 		return
 	}
 	if code, ok := strings.CutPrefix(address, "/result/"); ok {
-		if found, ok := s.sessions.result(code, r.Header.Get("X-Secret")); ok {
+		var wait time.Duration
+		if raw := r.URL.Query().Get("wait"); raw != "" {
+			if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+				wait = time.Duration(min(sec, 60)) * time.Second
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait + 5*time.Second))
+			}
+		}
+		after := 0
+		if raw := r.URL.Query().Get("after"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				after = n
+			}
+		}
+		if found, ok := s.sessions.waitResult(r.Context(), code, r.Header.Get("X-Secret"), wait, after); ok {
 			answerJSON(w, r, found)
 		} else {
 			answerText(w, r, http.StatusNotFound, "not found")
@@ -750,15 +1060,17 @@ func (s *site) post(w http.ResponseWriter, r *http.Request) {
 
 func (s *site) answerPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-CH", acceptCH)
-	page := []byte(s.pageTop + noscriptBlock(r) + s.pageBottom)
+	page := []byte(s.pageTop + s.noscriptBlock(r) + s.pageBottom)
 	answer(w, r, http.StatusOK, "text/html", page, nil)
 }
 
 func answerFile(w http.ResponseWriter, r *http.Request, file asset) {
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("ETag", file.etag)
-	if known := r.Header.Get("If-None-Match"); strings.TrimSpace(known) == "*" || strings.Contains(known, file.etag) {
+	if len(file.raw) > 512 {
 		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	if known := r.Header.Get("If-None-Match"); strings.TrimSpace(known) == "*" || strings.Contains(known, file.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -785,10 +1097,12 @@ func answer(w http.ResponseWriter, r *http.Request, status int, kind string, dat
 		h.Set("Vary", "Accept-Encoding")
 		if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
 			if zipped == nil {
-				zipped = zip(data, gzip.DefaultCompression)
+				zipped = zipPooled(data)
 			}
-			data = zipped
-			h.Set("Content-Encoding", "gzip")
+			if len(zipped) < len(data) {
+				data = zipped
+				h.Set("Content-Encoding", "gzip")
+			}
 		}
 	}
 	h.Set("Content-Type", kind+"; charset=utf-8")
@@ -796,6 +1110,46 @@ func answer(w http.ResponseWriter, r *http.Request, status int, kind string, dat
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
 		w.Write(data) // fails only when the visitor has left
+	}
+}
+
+func runServer(ctx context.Context, addr string, handler http.Handler) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return runServerOnListener(ctx, ln, handler)
+}
+
+func runServerOnListener(ctx context.Context, ln net.Listener, handler http.Handler) error {
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       2 * time.Minute, // longer than the tunnel keeps its connections, so it never meets a closed one
+		MaxHeaderBytes:    64 << 10,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tc, ok := c.(*headerTrackConn); ok {
+				return context.WithValue(ctx, headerStateKey{}, tc.state)
+			}
+			return ctx
+		},
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := server.Serve(headerOrderListener{ln}); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
 	}
 }
 
@@ -810,13 +1164,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := &http.Server{
-		Addr:           fmt.Sprintf("127.0.0.1:%d", *port),
-		Handler:        handler,
-		ReadTimeout:    10 * time.Second,
-		WriteTimeout:   10 * time.Second,
-		IdleTimeout:    2 * time.Minute, // longer than the tunnel keeps its connections, so it never meets a closed one
-		MaxHeaderBytes: 64 << 10,
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go handler.sessions.sweep(ctx, time.Minute)
+	if err := runServer(ctx, fmt.Sprintf("127.0.0.1:%d", *port), handler); err != nil {
+		log.Fatal(err)
 	}
-	log.Fatal(server.ListenAndServe())
 }

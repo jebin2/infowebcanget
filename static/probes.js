@@ -729,6 +729,48 @@ export async function probeWebXR() {
   return modes.length ? modes.join(", ") : null;
 }
 
+// ── Compute Pressure Observer & Idle CPU Speed Micro-Probe ───────────────────
+
+export function createPressureTracker(onUpdate) {
+  if (typeof globalThis.PressureObserver !== "function") return null;
+  try {
+    const observer = new PressureObserver((records) => {
+      const last = records[records.length - 1];
+      if (last?.state) onUpdate(last.state);
+    });
+    observer.observe("cpu", { sampleInterval: 2000 }).catch(() => {});
+    return observer;
+  } catch {
+    return null;
+  }
+}
+
+// Runs a tiny ~6 ms math loop when the browser is idle to estimate single-thread speed tier.
+export function probeCpuTier() {
+  return new Promise((resolve) => {
+    const run = () => {
+      const start = performance.now();
+      let ops = 0;
+      let acc = 1.0001;
+      while (performance.now() - start < 6) {
+        for (let i = 0; i < 4000; i++) {
+          acc = (acc * 1.000001 + i) % 999983;
+        }
+        ops += 4; // thousands of ops
+      }
+      const elapsed = Math.max(1, performance.now() - start);
+      const kopsPerMs = Math.round(ops / elapsed);
+      const tier = kopsPerMs >= 350 ? "High-speed" : kopsPerMs >= 140 ? "Mid-range" : "Throttled / low-power";
+      resolve(`${tier} (~${kopsPerMs}k ops/ms${acc < 0 ? "!" : ""})`);
+    };
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(run, { timeout: 400 });
+    } else {
+      setTimeout(run, 30);
+    }
+  });
+}
+
 // ── Live Passive Behavioral Tracker (Zero Permission, Never Stores Keys!) ─────
 
 export function createBehaviorTracker(onUpdate) {

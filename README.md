@@ -9,14 +9,14 @@ Nothing is saved, and nothing is sent to other companies.
 
 ## Use it
 
-**In a browser:** open the site. Use the buttons to copy the result or compare two browsers.
+**In a browser:** open the site. Use the buttons to copy, download JSON, or compare two browsers.
 "Unlock all info" shows what a site gets when you also allow location, camera and so on. It asks first.
 
 **In a terminal:**
 
     curl https://infowebcanget.voidall.com/myinfo
 
-This shows what a server sees, such as your address and country. Use `/me` for JSON.
+This shows what a server sees, such as your address, reverse DNS and country. Use `/me` for JSON or `/ip` for just your address.
 
 ## Get a phone's details from a script
 
@@ -27,7 +27,7 @@ A script can ask for a one-time address, open it on any device, and read back wh
 
     # open https://infowebcanget.voidall.com/abcdef on the device, then:
 
-    curl -H "X-Secret: ..." https://infowebcanget.voidall.com/result/abcdef
+    curl -H "X-Secret: ..." "https://infowebcanget.voidall.com/result/abcdef?wait=30"
 
 The report is kept in memory only, and deleted once read or after five minutes.
 Do not open a one-time address that a stranger sends you.

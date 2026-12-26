@@ -1,5 +1,6 @@
 // The pointer test: reports where each tap lands, so that a tool can learn how far its pointer moves.
 const status = document.getElementById("status");
+const started = performance.now();
 let sent = 0;
 let queue = Promise.resolve(); // one at a time, so taps arrive in order
 
@@ -20,8 +21,18 @@ addEventListener("pointerdown", (event) => {
   dot.style.top = `${event.clientY}px`;
   document.body.append(dot);
   const tap = {
-    x: event.clientX, y: event.clientY,
-    pageWidth: innerWidth, pageHeight: innerHeight, width: screen.width, height: screen.height,
+    x: event.clientX,
+    y: event.clientY,
+    pageWidth: innerWidth,
+    pageHeight: innerHeight,
+    width: screen.width,
+    height: screen.height,
+    scale: devicePixelRatio || 1,
+    pointerType: event.pointerType || "",
+    pressure: Number.isFinite(event.pressure) ? +event.pressure.toFixed(3) : 0,
+    contactWidth: Number.isFinite(event.width) ? +event.width.toFixed(1) : 0,
+    contactHeight: Number.isFinite(event.height) ? +event.height.toFixed(1) : 0,
+    t: Math.round(performance.now() - started),
   };
   queue = queue.then(() => send(tap));
 });

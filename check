@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs all tests. Uses mise's Go when none is installed.
+# Runs all tests. Checks standard Go locations and falls back to mise when needed.
 set -e
 cd "$(dirname "$0")"
+export PATH="$HOME/.local/go/bin:/usr/local/go/bin:$PATH"
 go=(go)
 go version >/dev/null 2>&1 || go=(mise x go@1.22 -- go)
 "${go[@]}" vet .
-"${go[@]}" test .
+"${go[@]}" test -race .
 node --test --test-reporter=dot tests/*.mjs

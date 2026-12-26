@@ -252,6 +252,7 @@ info "$(systemctl --version | head -1)"
 
 # ── 2. Build and test ──────────────────────────────────────────────────────────────────
 step "Build and test"
+export PATH="$HOME/.local/go/bin:/usr/local/go/bin:$PATH"
 go version >/dev/null 2>&1 || error "Go not found — install Go 1.22 or newer (sudo apt install golang-go)."
 (cd "$APP_DIR" && go test -count=1 .) \
   || error "Tests failed — nothing was deployed."
@@ -267,7 +268,7 @@ info "Starting '$APP_NAME' on 127.0.0.1:$PORT..."
 # Bound to 127.0.0.1, so every request arrives through the Cloudflare Tunnel:
 # CF-Connecting-IP (set by Cloudflare, not the visitor) is the real client IP
 # used for per-client limits.
-SERVICE_ENV=()
+SERVICE_ENV=("GOMEMLIMIT=120MiB")
 install_service "$APP_DIR" "$PROGRAM" -port "$PORT"
 
 if ! wait_for_port 30 "$PORT" "$APP_NAME"; then

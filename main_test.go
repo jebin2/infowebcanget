@@ -1,16 +1,21 @@
 package main
 
 import (
+	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -418,5 +423,260 @@ func TestBadReports(t *testing.T) {
 func TestLongTextIsCut(t *testing.T) {
 	if got := cleanText("ééé\x00é", 4); got != "ééé" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestVisitorFallback(t *testing.T) {
+	cases := []struct {
+		remote, cf, want string
+	}{
+		{"127.0.0.1:4321", "203.0.113.5", "203.0.113.5"},
+		{"127.0.0.1:4321", "", "127.0.0.1"},
+		{"[::1]:4321", "", "::1"},
+		{"198.51.100.7", "", "198.51.100.7"},
+		{"[2001:db8::1]", "", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest("GET", "/me", nil)
+		r.RemoteAddr = tc.remote
+		if tc.cf != "" {
+			r.Header.Set("CF-Connecting-IP", tc.cf)
+		}
+		if got := visitor(r); got != tc.want {
+			t.Errorf("remote=%q cf=%q: got %q, want %q", tc.remote, tc.cf, got, tc.want)
+		}
+	}
+}
+
+func TestZipPooledConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := strings.Repeat(fmt.Sprintf("hello-%d-", id), 200)
+			out := zipPooled([]byte(payload))
+			r, err := gzip.NewReader(strings.NewReader(string(out)))
+			if err != nil {
+				t.Errorf("reader: %v", err)
+				return
+			}
+			got, err := io.ReadAll(r)
+			r.Close()
+			if err != nil || string(got) != payload {
+				t.Errorf("mismatch for goroutine %d: err=%v len=%d", id, err, len(got))
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestGracefulShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runServerOnListener(ctx, ln, http.NotFoundHandler())
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("shutdown returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not shut down cleanly")
+	}
+}
+
+func TestIPShortcut(t *testing.T) {
+	url, _ := startSite(t)
+	res, body := ask(t, "GET", url+"/ip", "", headers{"CF-Connecting-IP": "198.51.100.42"})
+	if res.StatusCode != 200 || body != "198.51.100.42\n" {
+		t.Fatalf("got %d %q", res.StatusCode, body)
+	}
+}
+
+func TestLongPollResult(t *testing.T) {
+	url, _ := startSite(t)
+	code, secret := newCode(t, url)
+
+	// Report arrives 40ms later; ?wait=5 should wake immediately instead of waiting 5s.
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		ask(t, "POST", url+"/"+code, goodReport, nil)
+	}()
+	start := time.Now()
+	res, body := ask(t, "GET", url+"/result/"+code+"?wait=5", "", headers{"X-Secret": secret})
+	elapsed := time.Since(start)
+	if res.StatusCode != 200 || !strings.Contains(body, `"width":393`) {
+		t.Fatalf("unexpected long-poll report: %d %s", res.StatusCode, body)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("long-poll took too long: %v", elapsed)
+	}
+
+	// Bad secret fails immediately without blocking.
+	start = time.Now()
+	res, _ = ask(t, "GET", url+"/result/"+code+"?wait=5", "", headers{"X-Secret": "wrong"})
+	if res.StatusCode != 404 || time.Since(start) > 500*time.Millisecond {
+		t.Errorf("bad secret should return 404 immediately, got %d in %v", res.StatusCode, time.Since(start))
+	}
+
+	// Tap long-poll with ?wait=5&after=1 wakes when the 2nd tap lands.
+	_, madeRaw := ask(t, "POST", url+"/new/taps", "", nil)
+	var made struct{ Code, Secret string }
+	json.Unmarshal([]byte(madeRaw), &made)
+	tap1 := `{"x":10,"y":20,"pageWidth":400,"pageHeight":800,"width":400,"height":800,"scale":3,"pointerType":"touch","pressure":0.5,"contactWidth":12,"contactHeight":12,"t":15}`
+	tap2 := `{"x":30,"y":40,"pageWidth":400,"pageHeight":800,"width":400,"height":800,"pointerType":"mouse","t":120}`
+	ask(t, "POST", url+"/"+made.Code, tap1, nil)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		ask(t, "POST", url+"/"+made.Code, tap2, nil)
+	}()
+	start = time.Now()
+	res, body = ask(t, "GET", url+"/result/"+made.Code+"?wait=5&after=1", "", headers{"X-Secret": made.Secret})
+	if res.StatusCode != 200 || !strings.Contains(body, `"pointerType":"mouse"`) || !strings.Contains(body, `"scale":3`) {
+		t.Fatalf("unexpected tap long-poll: %d %s", res.StatusCode, body)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("tap long-poll took too long: %v", time.Since(start))
+	}
+	// Out-of-range optional tap field is rejected.
+	if bad, _ := ask(t, "POST", url+"/"+made.Code, `{"x":1,"y":1,"pageWidth":1,"pageHeight":1,"width":1,"height":1,"scale":-2}`, nil); bad.StatusCode != 400 {
+		t.Errorf("bad optional scale: got %d", bad.StatusCode)
+	}
+}
+
+func TestHeaderOrderFingerprint(t *testing.T) {
+	static, err := fs.Sub(embedded, "static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newSite(static, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runServerOnListener(ctx, ln, s)
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	sendRaw := func(rawReq string) map[string]string {
+		t.Helper()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		var out map[string]string
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("bad json %q: %v", body, err)
+		}
+		return out
+	}
+
+	// Two requests on the same HTTP/1.1 Keep-Alive connection with different header orders.
+	r1 := sendRaw("GET /me HTTP/1.1\r\nHost: example\r\nUser-Agent: A\r\nAccept-Language: en\r\n\r\n")
+	r2 := sendRaw("GET /me HTTP/1.1\r\nHost: example\r\nAccept-Language: en\r\nUser-Agent: A\r\n\r\n")
+	h1, h2 := r1["Header-order hash"], r2["Header-order hash"]
+	if !regexp.MustCompile(`^[0-9a-f]{12} \(3 headers\)$`).MatchString(h1) {
+		t.Fatalf("unexpected header-order hash %q", h1)
+	}
+	if h1 == h2 {
+		t.Errorf("different header orders produced identical hash: %q", h1)
+	}
+}
+
+func TestReverseDNSPTR(t *testing.T) {
+	now := time.Now()
+	cache := newPTRCache(func() time.Time { return now })
+	var calls atomic.Int32
+	cache.lookup = func(_ context.Context, ip string) ([]string, error) {
+		calls.Add(1)
+		return []string{"dns.google."}, nil
+	}
+	// Private and documentation IPs must never trigger DNS lookups.
+	for _, skip := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "203.0.113.7", "2001:db8::1"} {
+		if got := cache.get(context.Background(), skip); got != "" {
+			t.Errorf("%s: got %q", skip, got)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 lookups for private/doc IPs, got %d", calls.Load())
+	}
+	// Public IP is looked up once, stripped of trailing dot, and cached.
+	if got := cache.get(context.Background(), "8.8.8.8"); got != "dns.google" {
+		t.Fatalf("got %q", got)
+	}
+	if got := cache.get(context.Background(), "8.8.8.8"); got != "dns.google" || calls.Load() != 1 {
+		t.Fatalf("cache miss: got %q calls=%d", got, calls.Load())
+	}
+}
+
+func TestSessionSweeper(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Now()
+	s := newSessions(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	s.create("a", wantsReport)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		s.sweep(ctx, 10*time.Millisecond)
+		close(done)
+	}()
+	mu.Lock()
+	now = now.Add(keepFor + time.Second)
+	mu.Unlock()
+	time.Sleep(40 * time.Millisecond)
+	s.lock.Lock()
+	left := len(s.live)
+	s.lock.Unlock()
+	cancel()
+	<-done
+	if left != 0 {
+		t.Errorf("sweeper left %d expired sessions", left)
+	}
+}
+
+func BenchmarkAnswerPageGzip(b *testing.B) {
+	static, err := fs.Sub(embedded, "static")
+	if err != nil {
+		b.Fatal(err)
+	}
+	s, err := newSite(static, time.Now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	req.Header.Set("CF-IPCountry", "IN")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
 	}
 }
