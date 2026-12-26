@@ -75,12 +75,23 @@ def _pack_asset(kind, data):
     return (kind, data, gz if len(gz) < len(data) else None, etag)
 
 
-# Read and pre-compress once at startup, so requests never touch disk or re-compress.
-STATIC = {
-    "/" + f.name: _pack_asset(TYPES[f.suffix], f.read_bytes())
-    for f in (Path(__file__).resolve().parent / "static").iterdir()
-    if f.suffix in TYPES
-}
+def load_static(folder):
+    """{path: asset}, read and compressed once at startup, so requests never touch the disk.
+
+    Files refer to each other as "/name.js". Each such address gets ?v=<version>, which changes when
+    any file does. Caches may then keep files for long without mixing old and new ones after a deploy.
+    """
+    files = {"/" + f.name: (TYPES[f.suffix], f.read_bytes()) for f in sorted(folder.iterdir()) if f.suffix in TYPES}
+    version = hashlib.sha256(b"".join(data for _, data in files.values())).hexdigest()[:10]
+    assets = {}
+    for path, (kind, data) in files.items():
+        for other in files:
+            data = data.replace(f'"{other}"'.encode(), f'"{other}?v={version}"'.encode())
+        assets[path] = _pack_asset(kind, data)
+    return assets
+
+
+STATIC = load_static(Path(__file__).resolve().parent / "static")
 PAGE = STATIC.pop("/index.html")
 
 
@@ -221,8 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=head_only)
         if path in STATIC:
-            # Kept by the browser but checked on every visit, so a deploy never mixes old and new files.
-            return self.answer_asset(STATIC[path], cache="no-cache", head_only=head_only)
+            return self.answer_asset(STATIC[path], cache="public, max-age=86400", head_only=head_only)
         if path == "/me":
             extra = {"X-Server-Time": str(int(time.time() * 1000)), "Accept-CH": ACCEPT_CH}
             ua = self.headers.get("User-Agent", "")

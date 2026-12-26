@@ -1,7 +1,9 @@
 import gzip
 import http.client
 import json
+import re
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -84,7 +86,29 @@ class SiteTest(unittest.TestCase):
                     self.assertEqual(r.headers["Cache-Control"], "no-store")
                 else:
                     self.assertTrue(r.headers["ETag"])
-                    self.assertEqual(r.headers["Cache-Control"], "no-cache")
+                    self.assertIn("max-age=", r.headers["Cache-Control"])
+
+    def test_every_file_reference_has_the_version(self):
+        names = [n[1:] for n in server.STATIC]
+        found = 0
+        for path in ("/", *server.STATIC):
+            text = self.request(path)[1].decode()
+            for name in names:
+                self.assertNotIn(f'"/{name}"', text, f"{path} refers to {name} without a version")
+                found += text.count(f'"/{name}?v=')
+        self.assertGreaterEqual(found, 5)
+        address = re.search(r'src="(/main\.js\?v=\w+)"', self.request("/")[1].decode()).group(1)
+        self.assertEqual(self.request(address)[0], 200)
+
+    def test_version_changes_with_any_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page, script = Path(folder, "index.html"), Path(folder, "a.js")
+            page.write_text('<script src="/a.js"></script>')
+            script.write_text("1")
+            before = server.load_static(Path(folder))["/index.html"]
+            self.assertEqual(before, server.load_static(Path(folder))["/index.html"])
+            script.write_text("2")
+            self.assertNotEqual(before, server.load_static(Path(folder))["/index.html"])
 
     def test_gzip_etag_head_and_keepalive(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.site.server_port, timeout=5)
