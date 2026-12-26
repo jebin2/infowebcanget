@@ -18,24 +18,6 @@ Nothing is saved, and nothing is sent to other companies.
 
 This shows what a server sees, such as your address and country. Use `/me` for JSON.
 
-## Run your own
-
-You need [Go](https://go.dev/dl/) 1.22 or newer.
-
-    git clone https://github.com/jebin2/infowebcanget
-    cd infowebcanget
-    go build
-    ./infowebcanget -port 7864
-
-Then open http://localhost:7864. The program is a single file with everything inside, so you can copy it anywhere.
-Country and similar details only appear behind Cloudflare, which adds them.
-
-To put it online on a Linux server with a Cloudflare Tunnel:
-
-    DOMAIN=info.example.com bash deploy.sh
-
-To update it later, run `git pull` and the same command again.
-
 ## Get a phone's details from a script
 
 A script can ask for a one-time address, open it on any device, and read back what the page found:
@@ -57,7 +39,7 @@ Do not open a one-time address that a stranger sends you.
 - `static/device.js`: the lists of known devices.
 - `main.go`: the server.
 
-Run `./check` to test everything. It also needs [Node](https://nodejs.org) 22 or newer.
+Run `./check` to test everything. It needs [Go](https://go.dev/dl/) 1.22 and [Node](https://nodejs.org) 22, or newer.
 
 ## License
 
