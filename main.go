@@ -12,7 +12,10 @@
 //	POST /<code>          <- the report              the page sends it
 //	GET  /result/<code>   -> {"opened", "report"}    the tool reads it, with the secret in X-Secret
 //
-// Reports are kept in memory only, and deleted once read or after five minutes.
+//	POST /new/taps        -> the same, for a page that reports where it is tapped instead.
+//	                         Its result has "taps", a growing list, and can be read again and again.
+//
+// Both are kept in memory only: reports until read, and everything for five minutes at most.
 // Visits to the front page are not kept or logged at all. The page is built into the program.
 package main
 
@@ -38,6 +41,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +56,7 @@ const (
 	maxSessions   = 1000
 	maxPerVisitor = 20
 	maxReport     = 16384
+	maxTaps       = 100
 	noscriptMark  = "<!--NOSCRIPT-->"
 
 	csp = "default-src 'none'; script-src 'self'; style-src 'self'; " +
@@ -205,10 +210,8 @@ func readReport(body []byte) (*report, error) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
-	for _, n := range []*float64{r.Width, r.Height, r.Scale, r.PageWidth, r.PageHeight, r.TouchPoints} {
-		if n == nil || *n < 0 || *n >= 100000 {
-			return nil, errors.New("a number is missing or out of range")
-		}
+	if !allGood(r.Width, r.Height, r.Scale, r.PageWidth, r.PageHeight, r.TouchPoints) {
+		return nil, errors.New("a number is missing or out of range")
 	}
 	if r.Details == nil {
 		return nil, errors.New("no details")
@@ -216,18 +219,59 @@ func readReport(body []byte) (*report, error) {
 	return &r, nil
 }
 
+// tap is where the pointer test was tapped, in page units, with the sizes needed to make sense of it.
+type tap struct {
+	X          *float64 `json:"x"`
+	Y          *float64 `json:"y"`
+	PageWidth  *float64 `json:"pageWidth"`
+	PageHeight *float64 `json:"pageHeight"`
+	Width      *float64 `json:"width"`
+	Height     *float64 `json:"height"`
+}
+
+func readTap(body []byte) (*tap, error) {
+	var t tap
+	if err := json.Unmarshal(body, &t); err != nil {
+		return nil, err
+	}
+	if !allGood(t.X, t.Y, t.PageWidth, t.PageHeight, t.Width, t.Height) {
+		return nil, errors.New("a number is missing or out of range")
+	}
+	return &t, nil
+}
+
+func allGood(numbers ...*float64) bool {
+	for _, n := range numbers {
+		if n == nil || *n < 0 || *n >= 100000 {
+			return false
+		}
+	}
+	return true
+}
+
 // ── One-time codes ────────────────────────────────────────────────────────────
 
 type session struct {
 	visitor, secret string
 	made            time.Time
+	kind            kind
 	opened          bool
 	report          *report
+	taps            []*tap
 }
+
+// kind is which page a code opens.
+type kind int
+
+const (
+	wantsReport kind = iota
+	wantsTaps
+)
 
 type result struct {
 	Opened bool    `json:"opened"`
 	Report *report `json:"report"`
+	Taps   []*tap  `json:"taps,omitempty"`
 }
 
 // sessions holds the codes handed out in the last minutes.
@@ -242,7 +286,7 @@ func newSessions(clock func() time.Time) *sessions {
 }
 
 // create returns a new code and secret, or false when there are too many.
-func (s *sessions) create(visitor string) (code, secret string, ok bool) {
+func (s *sessions) create(visitor string, what kind) (code, secret string, ok bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.forgetOld()
@@ -259,18 +303,40 @@ func (s *sessions) create(visitor string) (code, secret string, ok bool) {
 		code = randomCode()
 	}
 	secret = randomSecret()
-	s.live[code] = &session{visitor: visitor, secret: secret, made: s.clock()}
+	s.live[code] = &session{visitor: visitor, secret: secret, made: s.clock(), kind: what}
 	return code, secret, true
 }
 
-func (s *sessions) open(code string) bool {
+func (s *sessions) open(code string) (what kind, ok bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	one := s.find(code)
-	if one != nil {
-		one.opened = true
+	if one == nil {
+		return 0, false
 	}
-	return one != nil
+	one.opened = true
+	return one.kind, true
+}
+
+func (s *sessions) kindOf(code string) (what kind, ok bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	one := s.find(code)
+	if one == nil {
+		return 0, false
+	}
+	return one.kind, true
+}
+
+func (s *sessions) tap(code string, t *tap) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	one := s.find(code)
+	if one == nil || one.kind != wantsTaps || len(one.taps) >= maxTaps {
+		return false
+	}
+	one.taps = append(one.taps, t)
+	return true
 }
 
 // report keeps the first report only.
@@ -278,7 +344,7 @@ func (s *sessions) report(code string, r *report) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	one := s.find(code)
-	if one == nil || one.report != nil {
+	if one == nil || one.kind != wantsReport || one.report != nil {
 		return false
 	}
 	one.report = r
@@ -296,7 +362,7 @@ func (s *sessions) result(code, secret string) (result, bool) {
 	if one.report != nil {
 		delete(s.live, code)
 	}
-	return result{one.opened, one.report}, true
+	return result{one.opened, one.report, slices.Clone(one.taps)}, true
 }
 
 func (s *sessions) find(code string) *session {
@@ -549,6 +615,7 @@ type site struct {
 	static     map[string]asset
 	pageTop    string
 	pageBottom string
+	taps       asset
 }
 
 func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
@@ -560,8 +627,14 @@ func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
 	if !found {
 		return nil, errors.New("index.html is missing or has no " + noscriptMark)
 	}
+	taps, found := static["/taps.html"]
+	if !found {
+		return nil, errors.New("taps.html is missing")
+	}
+	// Pages are shown at their own addresses only.
 	delete(static, "/index.html")
-	return &site{newSessions(clock), static, top, bottom}, nil
+	delete(static, "/taps.html")
+	return &site{newSessions(clock), static, top, bottom, taps}, nil
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -618,9 +691,15 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.Method == http.MethodGet && s.sessions.open(strings.TrimPrefix(address, "/")) {
-		s.answerPage(w, r)
-		return
+	if r.Method == http.MethodGet {
+		if what, ok := s.sessions.open(strings.TrimPrefix(address, "/")); ok {
+			if what == wantsTaps {
+				answer(w, r, http.StatusOK, s.taps.kind, s.taps.raw, s.taps.zipped)
+			} else {
+				s.answerPage(w, r)
+			}
+			return
+		}
 	}
 	answerText(w, r, http.StatusNotFound, "This address is unknown or has expired.")
 }
@@ -631,8 +710,13 @@ func (s *site) post(w http.ResponseWriter, r *http.Request) {
 		answerText(w, r, http.StatusBadRequest, "bad request")
 		return
 	}
-	if r.URL.Path == "/new" {
-		code, secret, ok := s.sessions.create(visitor(r))
+	switch r.URL.Path {
+	case "/new", "/new/taps":
+		what := wantsReport
+		if r.URL.Path == "/new/taps" {
+			what = wantsTaps
+		}
+		code, secret, ok := s.sessions.create(visitor(r), what)
 		if !ok {
 			answerText(w, r, http.StatusTooManyRequests, "too many")
 			return
@@ -640,12 +724,24 @@ func (s *site) post(w http.ResponseWriter, r *http.Request) {
 		answerJSON(w, r, rows{{"code", code}, {"secret", secret}})
 		return
 	}
-	sent, err := readReport(body)
-	if err != nil {
-		answerText(w, r, http.StatusBadRequest, "bad report")
-		return
+	code := strings.TrimPrefix(r.URL.Path, "/")
+	taken := false
+	if what, _ := s.sessions.kindOf(code); what == wantsTaps {
+		sent, err := readTap(body)
+		if err != nil {
+			answerText(w, r, http.StatusBadRequest, "bad tap")
+			return
+		}
+		taken = s.sessions.tap(code, sent)
+	} else {
+		sent, err := readReport(body)
+		if err != nil {
+			answerText(w, r, http.StatusBadRequest, "bad report")
+			return
+		}
+		taken = s.sessions.report(code, sent)
 	}
-	if !s.sessions.report(strings.TrimPrefix(r.URL.Path, "/"), sent) {
+	if !taken {
 		answerText(w, r, http.StatusNotFound, "not found")
 		return
 	}
