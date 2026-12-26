@@ -1,0 +1,375 @@
+package main
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+const goodReport = `{"width":393,"height":852,"scale":3,"pageWidth":393,"pageHeight":700,"touchPoints":5,` +
+	`"details":{"Screen":{"Z":"1","A":"2"},"Device":{"Likely device":"Test\u001b[31m"}}}`
+
+type headers map[string]string
+
+func startSite(t *testing.T) (string, *site) {
+	t.Helper()
+	static, err := fs.Sub(embedded, "static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newSite(static, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(s)
+	t.Cleanup(server.Close)
+	return server.URL, s
+}
+
+// ask sends a request exactly as given: no added compression, no following of redirects.
+func ask(t *testing.T, method, url, body string, h headers) (*http.Response, string) {
+	t.Helper()
+	r, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range h {
+		r.Header.Set(name, value)
+	}
+	answer, err := (&http.Transport{DisableCompression: true, DisableKeepAlives: true}).RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer answer.Body.Close()
+	data, err := io.ReadAll(answer.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer, string(data)
+}
+
+func newCode(t *testing.T, url string) (code, secret string) {
+	t.Helper()
+	_, body := ask(t, "POST", url+"/new", "", nil)
+	var made struct{ Code, Secret string }
+	if err := json.Unmarshal([]byte(body), &made); err != nil || len(made.Code) != codeLength || len(made.Secret) != 32 {
+		t.Fatalf("unexpected answer %q", body)
+	}
+	return made.Code, made.Secret
+}
+
+func TestSessions(t *testing.T) {
+	now := time.Now()
+	fresh := func() *sessions { return newSessions(func() time.Time { return now }) }
+
+	t.Run("result needs the secret and is read once", func(t *testing.T) {
+		s := fresh()
+		code, secret, _ := s.create("a")
+		if _, ok := s.result(code, "wrong"); ok {
+			t.Error("a wrong secret worked")
+		}
+		if got, ok := s.result(code, secret); !ok || got.Opened || got.Report != nil {
+			t.Error("a new code should be unopened and empty")
+		}
+		first, second := &report{}, &report{}
+		if !s.open(code) || !s.report(code, first) {
+			t.Error("could not open and report")
+		}
+		if s.report(code, second) {
+			t.Error("a second report was taken")
+		}
+		if got, ok := s.result(code, secret); !ok || !got.Opened || got.Report != first {
+			t.Error("the first report should come back")
+		}
+		if _, ok := s.result(code, secret); ok {
+			t.Error("the report could be read twice")
+		}
+	})
+
+	t.Run("expires", func(t *testing.T) {
+		s := fresh()
+		code, secret, _ := s.create("a")
+		now = now.Add(keepFor + time.Second)
+		if s.open(code) {
+			t.Error("an old code could be opened")
+		}
+		if _, ok := s.result(code, secret); ok {
+			t.Error("an old code could be read")
+		}
+	})
+
+	t.Run("limits", func(t *testing.T) {
+		s := fresh()
+		for range maxPerVisitor {
+			if _, _, ok := s.create("a"); !ok {
+				t.Fatal("refused too early")
+			}
+		}
+		if _, _, ok := s.create("a"); ok {
+			t.Error("one visitor got too many codes")
+		}
+		if _, _, ok := s.create("b"); !ok {
+			t.Error("another visitor was refused")
+		}
+		now = now.Add(keepFor + time.Second)
+		if _, _, ok := s.create("a"); !ok {
+			t.Error("old codes still count")
+		}
+		for i := range maxSessions {
+			s.create(fmt.Sprint("many", i))
+		}
+		if _, _, ok := s.create("c"); ok || len(s.live) != maxSessions {
+			t.Errorf("%d codes at once", len(s.live))
+		}
+	})
+}
+
+func TestWholeRound(t *testing.T) {
+	url, _ := startSite(t)
+	code, secret := newCode(t, url)
+	if answer, page := ask(t, "GET", url+"/"+code, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/main.js") {
+		t.Error("the one-time address does not show the page")
+	}
+	if answer, _ := ask(t, "POST", url+"/"+code, goodReport, nil); answer.StatusCode != 200 {
+		t.Error("the report was refused")
+	}
+	if answer, _ := ask(t, "GET", url+"/result/"+code, "", nil); answer.StatusCode != 404 {
+		t.Error("the report could be read without the secret")
+	}
+	// Control characters are gone, and groups and rows keep the order they were sent in.
+	want := `{"opened":true,"report":` + strings.Replace(goodReport, `\u001b`, "", 1) + `}`
+	if _, body := ask(t, "GET", url+"/result/"+code, "", headers{"X-Secret": secret}); body != want {
+		t.Errorf("got  %s\nwant %s", body, want)
+	}
+}
+
+func TestLookingWithHeadDoesNotOpenACode(t *testing.T) {
+	url, _ := startSite(t)
+	code, secret := newCode(t, url)
+	ask(t, "HEAD", url+"/"+code, "", nil)
+	if _, body := ask(t, "GET", url+"/result/"+code, "", headers{"X-Secret": secret}); body != `{"opened":false,"report":null}` {
+		t.Error(body)
+	}
+}
+
+func TestStaticFilesAndHeaders(t *testing.T) {
+	url, _ := startSite(t)
+	for address, kind := range map[string]string{
+		"/": "text/html", "/main.js": "text/javascript", "/probes.js": "text/javascript", "/style.css": "text/css",
+	} {
+		answer, _ := ask(t, "GET", url+address, "", nil)
+		h := answer.Header
+		if !strings.HasPrefix(h.Get("Content-Type"), kind) || h.Get("X-Frame-Options") != "DENY" ||
+			!strings.Contains(h.Get("Content-Security-Policy"), "script-src 'self'") {
+			t.Errorf("%s: wrong headers %v", address, h)
+		}
+		if address == "/" {
+			if h.Get("Cache-Control") != "no-store" || !strings.Contains(h.Get("Accept-CH"), "Sec-CH-UA") {
+				t.Errorf("page: wrong headers %v", h)
+			}
+		} else if h.Get("ETag") == "" || !strings.Contains(h.Get("Cache-Control"), "max-age=") {
+			t.Errorf("%s: wrong headers %v", address, h)
+		}
+	}
+}
+
+func TestEveryFileReferenceHasTheVersion(t *testing.T) {
+	url, s := startSite(t)
+	found := 0
+	addresses := []string{"/"}
+	for address := range s.static {
+		addresses = append(addresses, address)
+	}
+	for _, address := range addresses {
+		_, text := ask(t, "GET", url+address, "", nil)
+		for name := range s.static {
+			if strings.Contains(text, `"`+name+`"`) {
+				t.Errorf("%s refers to %s without a version", address, name)
+			}
+			found += strings.Count(text, `"`+name+`?v=`)
+		}
+	}
+	if found < 5 {
+		t.Errorf("only %d references found", found)
+	}
+	_, page := ask(t, "GET", url+"/", "", nil)
+	main := regexp.MustCompile(`src="(/main\.js\?v=\w+)"`).FindStringSubmatch(page)
+	if main == nil {
+		t.Fatal("the page does not load main.js")
+	}
+	if answer, _ := ask(t, "GET", url+main[1], "", nil); answer.StatusCode != 200 {
+		t.Error("the versioned address does not work")
+	}
+}
+
+func TestVersionChangesWithAnyFile(t *testing.T) {
+	page := func(script string) asset {
+		assets, err := loadStatic(fstest.MapFS{
+			"index.html": {Data: []byte(`<script src="/a.js"></script>`)}, "a.js": {Data: []byte(script)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assets["/index.html"]
+	}
+	if !reflect.DeepEqual(page("1"), page("1")) {
+		t.Error("the version changes by itself")
+	}
+	if page("1").etag == page("2").etag {
+		t.Error("the version stays the same when a file changes")
+	}
+}
+
+func TestCompressionAndCaching(t *testing.T) {
+	url, _ := startSite(t)
+	for address, text := range map[string]string{"/main.js": "collectSlow", "/": "<noscript>"} {
+		answer, body := ask(t, "GET", url+address, "", headers{"Accept-Encoding": "gzip"})
+		unzipped, err := gzip.NewReader(strings.NewReader(body))
+		if err != nil || answer.Header.Get("Content-Encoding") != "gzip" {
+			t.Fatalf("%s is not compressed: %v", address, err)
+		}
+		if data, _ := io.ReadAll(unzipped); !strings.Contains(string(data), text) {
+			t.Errorf("%s does not contain %s", address, text)
+		}
+	}
+	answer, _ := ask(t, "GET", url+"/main.js", "", nil)
+	etag := answer.Header.Get("ETag")
+	for _, known := range []string{etag, "W/" + etag} { // Cloudflare adds the W/
+		if answer, body := ask(t, "GET", url+"/main.js", "", headers{"If-None-Match": known}); answer.StatusCode != 304 || body != "" {
+			t.Errorf("%s: got %d", known, answer.StatusCode)
+		}
+	}
+	if answer, body := ask(t, "HEAD", url+"/style.css", "", nil); answer.StatusCode != 200 || body != "" || answer.ContentLength <= 0 {
+		t.Error("HEAD should give the size and no content")
+	}
+}
+
+func TestMe(t *testing.T) {
+	url, _ := startSite(t)
+	answer, body := ask(t, "GET", url+"/me", "", headers{
+		"CF-Connecting-IP": "10.1.2.3", "CF-IPCountry": "IN", "CF-IPCity": "Mumbai", "CF-Region": "Maharashtra",
+		"CF-Region-Code": "MH", "CF-Timezone": "Asia/Kolkata", "CF-Ray": "abc-BOM", "CF-Visitor": `{"scheme":"https"}`,
+		"CF-IPASN": "13335", "CF-TLS-Version": "TLSv1.3", "Accept-Encoding": "br, zstd", "Sec-GPC": "1",
+		"Sec-CH-UA-Platform": `"Linux"`, "Sec-Fetch-Site": "none", "User-Agent": "TestBrowser/1.0",
+	})
+	want := `{"Your address":"10.1.2.3","IP version":"IPv4 (private)","ASN / Network":"AS13335","Country":"IN",` +
+		`"Region":"Maharashtra (MH)","City":"Mumbai","Server time zone":"Asia/Kolkata","Reached through":"BOM",` +
+		`"Protocol":"HTTPS (HTTP/1.1)","TLS":"TLSv1.3","Compression":"br, zstd","Privacy signal (HTTP)":"Sec-GPC: 1",` +
+		`"Client hints (HTTP)":"Platform=\"Linux\"","Fetch metadata":"site=none"}`
+	if body != want {
+		t.Errorf("got  %s\nwant %s", body, want)
+	}
+	if !regexp.MustCompile(`^\d+$`).MatchString(answer.Header.Get("X-Server-Time")) || len(answer.Header.Get("X-UA-Hash")) != 16 {
+		t.Errorf("wrong headers %v", answer.Header)
+	}
+	if _, body := ask(t, "GET", url+"/me", "", nil); strings.Contains(body, "Country") {
+		t.Error("empty rows should be left out")
+	}
+}
+
+func TestDescribeIP(t *testing.T) {
+	for address, want := range map[string]string{
+		"8.8.8.8": "IPv4 (public)", "2606:4700::1": "IPv6 (public)", "192.168.1.2": "IPv4 (private)", "fe80::1%eth0": "IPv6 (private)",
+		"fd00::1": "IPv6 (private)", "127.0.0.1": "IPv4 (loopback)", "::1": "IPv6 (loopback)", "nonsense": "", "": "",
+	} {
+		if got := describeIP(address); got != want {
+			t.Errorf("%q: got %q, want %q", address, got, want)
+		}
+	}
+}
+
+func TestMyinfo(t *testing.T) {
+	url, _ := startSite(t)
+	// U+009B starts a terminal command, like Escape does. Go refuses headers with Escape itself.
+	_, text := ask(t, "GET", url+"/myinfo", "", headers{
+		"CF-Connecting-IP": "203.0.113.7", "CF-IPCountry": "IN", "User-Agent": "curl/8.0\u009b31m"})
+	for _, line := range []string{`Your address: +203\.0\.113\.7`, `Country: +IN`, `Browser or tool: +curl/8\.031m`} {
+		if !regexp.MustCompile("(?m)^" + line + "$").MatchString(text) {
+			t.Errorf("no line like %q in:\n%s", line, text)
+		}
+	}
+	if !strings.HasSuffix(text, "\n") {
+		t.Error("the last line does not end")
+	}
+}
+
+func TestNoscriptAndPing(t *testing.T) {
+	url, _ := startSite(t)
+	_, page := ask(t, "GET", url+"/", "", headers{"CF-Connecting-IP": "198.51.100.9", "User-Agent": "<script>alert(1)</script>"})
+	for _, text := range []string{"<noscript>", "198.51.100.9", "&lt;script&gt;alert(1)&lt;/script&gt;"} {
+		if !strings.Contains(page, text) {
+			t.Errorf("the page does not contain %s", text)
+		}
+	}
+	if strings.Contains(page, "<script>alert(1)") || strings.Contains(page, noscriptMark) {
+		t.Error("the page contains something it must not")
+	}
+	if answer, body := ask(t, "GET", url+"/ping", "", nil); answer.StatusCode != 204 || body != "" || answer.Header.Get("X-Server-Time") == "" {
+		t.Error("wrong answer to /ping")
+	}
+}
+
+func TestUnknownAddresses(t *testing.T) {
+	url, _ := startSite(t)
+	for _, address := range []string{"/abcdef", "/result/abcdef", "/result/", "/favicon.ico", "/../etc/passwd",
+		"/main.go", "/static/main.js", "/index.html", "//", "/me/"} {
+		if answer, _ := ask(t, "GET", url+address, "", nil); answer.StatusCode != 404 {
+			t.Errorf("%s: got %d", address, answer.StatusCode)
+		}
+	}
+	if answer, _ := ask(t, "POST", url+"/abcdef", goodReport, nil); answer.StatusCode != 404 {
+		t.Errorf("report to an unknown code: got %d", answer.StatusCode)
+	}
+	if answer, _ := ask(t, "DELETE", url+"/", "", nil); answer.StatusCode != 405 {
+		t.Errorf("DELETE: got %d", answer.StatusCode)
+	}
+}
+
+func TestBadReports(t *testing.T) {
+	url, _ := startSite(t)
+	code, _ := newCode(t, url)
+	many := func(n int, value string) string {
+		var entries []string
+		for i := range n {
+			entries = append(entries, fmt.Sprintf(`"%d":%s`, i, value))
+		}
+		return "{" + strings.Join(entries, ",") + "}"
+	}
+	with := func(old, new string) string {
+		changed := strings.Replace(goodReport, old, new, 1)
+		if changed == goodReport {
+			t.Fatalf("%s is not in the report", old)
+		}
+		return changed
+	}
+	details := func(value string) string { return goodReport[:strings.Index(goodReport, `"details":`)] + `"details":` + value + "}" }
+	for _, bad := range []string{
+		"", "nope", "[]", "{}", "null", strings.Repeat("x", 20000), strings.Repeat("[", 15000), goodReport + "x",
+		with(`"width":393,`, ""), with("393", `"wide"`), with("393", "null"), with("393", "NaN"), with("393", "1e999"),
+		with("393", "100000"), with(`"scale":3`, `"scale":-1`),
+		details("null"), details(`"text"`), details(`[]`), details(`{"a":1}`), details(`{"a":{"b":1}}`), details(`{"a":{"b":null}}`),
+		details(many(21, "{}")), details(`{"a":` + many(41, `""`) + "}"),
+	} {
+		if answer, _ := ask(t, "POST", url+"/"+code, bad, nil); answer.StatusCode != 400 {
+			t.Errorf("%.60q: got %d", bad, answer.StatusCode)
+		}
+	}
+	if answer, _ := ask(t, "POST", url+"/"+code, details(many(20, many(40, `""`))), nil); answer.StatusCode != 200 {
+		t.Errorf("the largest allowed report: got %d", answer.StatusCode)
+	}
+}
+
+func TestLongTextIsCut(t *testing.T) {
+	if got := cleanText("ééé\x00é", 4); got != "ééé" {
+		t.Errorf("got %q", got)
+	}
+}

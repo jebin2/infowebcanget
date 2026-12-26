@@ -6,7 +6,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFERRED_PORT=7864
 PORT_REQUESTED="${PORT:-}"
 DOMAIN="${DOMAIN:-infowebcanget.voidall.com}"
-PYTHON=/usr/bin/python3
+PROGRAM="$APP_DIR/$APP_NAME"
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
@@ -16,7 +16,7 @@ error() { echo -e "${RED}[✗]${NC} $*"; exit 1; }
 step()  { echo -e "\n${BLUE}──${NC} $*"; }
 
 echo ""
-echo "  infowebcanget — VPS deploy (Python, Cloudflare Tunnel)"
+echo "  infowebcanget — VPS deploy (Go, Cloudflare Tunnel)"
 echo "  ──────────────────────────────────────────────"
 
 # ── Port and route safety ─────────────────────────────────────────────────────
@@ -250,12 +250,16 @@ command -v systemctl >/dev/null 2>&1 || error "systemd not found — the app run
 sudo -n true 2>/dev/null || warn "sudo will ask for your password (to install the service)"
 info "$(systemctl --version | head -1)"
 
-# ── 2. Tests ──────────────────────────────────────────────────────────────────
-step "Tests"
-[ -x "$PYTHON" ] || error "Python not found at $PYTHON"
-(cd "$APP_DIR" && "$PYTHON" -B -m unittest discover -q -s tests 2>/dev/null) \
-  || error "Tests failed — nothing was deployed. See: cd $APP_DIR && python3 -m unittest discover -s tests"
-info "Python $("$PYTHON" --version | awk '{print $2}'), tests passed"
+# ── 2. Build and test ──────────────────────────────────────────────────────────────────
+step "Build and test"
+go version >/dev/null 2>&1 || error "Go not found — install Go 1.22 or newer (sudo apt install golang-go)."
+(cd "$APP_DIR" && go test -count=1 .) \
+  || error "Tests failed — nothing was deployed."
+# Built beside the running program, then swapped in, so a failed build changes nothing.
+(cd "$APP_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$PROGRAM.new" .) \
+  || error "Build failed — nothing was deployed."
+mv "$PROGRAM.new" "$PROGRAM"
+info "$(go version | awk '{print $3}'), tests passed, built $PROGRAM"
 
 # ── 3. Start / restart the service ────────────────────────────────────────────
 step "Service"
@@ -264,7 +268,7 @@ info "Starting '$APP_NAME' on 127.0.0.1:$PORT..."
 # CF-Connecting-IP (set by Cloudflare, not the visitor) is the real client IP
 # used for per-client limits.
 SERVICE_ENV=()
-install_service "$APP_DIR" "$PYTHON" -I "$APP_DIR/server.py" --port "$PORT"
+install_service "$APP_DIR" "$PROGRAM" -port "$PORT"
 
 if ! wait_for_port 30 "$PORT" "$APP_NAME"; then
   error "'$APP_NAME' did not bind port $PORT within 30s.
@@ -328,7 +332,7 @@ echo ""
 echo "  ─────────────────────────────────────────"
 info "Done!"
 echo ""
-echo "  Python server on 127.0.0.1:$PORT"
+echo "  Go server on 127.0.0.1:$PORT"
 echo "  Tunnel:  https://$DOMAIN"
 echo ""
 echo "  Useful commands:"

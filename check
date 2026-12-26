@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Runs all tests.
+# Runs all tests. Uses mise's Go when none is installed.
 set -e
 cd "$(dirname "$0")"
-python3 -m unittest discover -q -s tests
+go=(go)
+go version >/dev/null 2>&1 || go=(mise x go@1.22 -- go)
+"${go[@]}" vet .
+"${go[@]}" test .
 node --test --test-reporter=dot tests/*.mjs
