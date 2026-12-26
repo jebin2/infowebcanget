@@ -3,26 +3,34 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="See everything your browser tells a website about your device: screen, system, hardware and more. Nothing is saved.">
+<meta name="description" content="See everything your browser tells a website about your device: hardware, screen, GPU, audio, fonts, fingerprints, network and more. Nothing is saved.">
 <meta name="color-scheme" content="light dark">
 <title>Info Web Can Get: what your device tells a website</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="modulepreload" href="/collect.js">
+<link rel="modulepreload" href="/device.js">
+<link rel="modulepreload" href="/probes.js">
 <script type="module" src="/main.js"></script>
 </head>
 <body>
 <main>
   <header>
     <div class="screen" id="screen" aria-hidden="true"><span id="screen-size"></span></div>
-    <div>
+    <div class="hero">
       <h1 id="device">Looking at your device</h1>
       <p id="summary">This page needs JavaScript to read your screen and browser.</p>
+      <div class="stats" id="stats" aria-live="polite"></div>
       <p id="status" role="status"></p>
-      <button id="copy" type="button" hidden>Copy everything</button>
+      <div class="controls" id="controls" hidden>
+        <input id="filter" type="search" placeholder="Filter signals… (press /)" aria-label="Filter signals" autocomplete="off" spellcheck="false">
+        <button id="copy" type="button">Copy text</button>
+        <button id="copy-json" type="button" class="secondary">Copy JSON</button>
+      </div>
     </div>
   </header>
   <div id="groups"></div>
   <footer>
-    <p>Any website you open can read all of this without asking. This page saves none of it.
+    <p>Any website you open can read all of this without asking permission. Nothing is saved, logged or sent to third parties.
     <a href="https://github.com/jebin2/infowebcanget">See the code</a></p>
   </footer>
 </main>

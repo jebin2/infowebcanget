@@ -1,3 +1,5 @@
+import gzip
+import http.client
 import json
 import sys
 import threading
@@ -72,14 +74,73 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(result["report"]["details"]["Device"]["Likely device"], "Test[31m")  # no control characters
 
     def test_static_files_and_headers(self):
-        for path, kind in (("/", "text/html"), ("/main.js", "text/javascript"), ("/style.css", "text/css")):
+        for path, kind in (("/", "text/html"), ("/main.js", "text/javascript"), ("/probes.js", "text/javascript"), ("/style.css", "text/css")):
             with urllib.request.urlopen(f"http://127.0.0.1:{self.site.server_port}{path}", timeout=5) as r:
                 self.assertIn(kind, r.headers["Content-Type"])
                 self.assertIn("script-src 'self'", r.headers["Content-Security-Policy"])
+                self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+                if path == "/":
+                    self.assertIn("Sec-CH-UA", r.headers["Accept-CH"])
+                    self.assertEqual(r.headers["Cache-Control"], "no-store")
+                else:
+                    self.assertTrue(r.headers["ETag"])
+                    self.assertIn("max-age=", r.headers["Cache-Control"])
+
+    def test_gzip_etag_head_and_keepalive(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.site.server_port, timeout=5)
+        try:
+            conn.request("GET", "/main.js", headers={"Accept-Encoding": "gzip"})
+            r1 = conn.getresponse()
+            body1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader("Content-Encoding"), "gzip")
+            self.assertIn(b"collectSlow", gzip.decompress(body1))
+            etag = r1.getheader("ETag")
+            self.assertTrue(etag)
+
+            # Reuse same HTTP/1.1 connection for conditional GET -> 304 Not Modified.
+            conn.request("GET", "/main.js", headers={"If-None-Match": etag})
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 304)
+            self.assertEqual(r2.read(), b"")
+
+            # HEAD on same persistent connection.
+            conn.request("HEAD", "/style.css", headers={"Accept-Encoding": "gzip"})
+            r3 = conn.getresponse()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(r3.read(), b"")
+            self.assertGreater(int(r3.getheader("Content-Length")), 0)
+        finally:
+            conn.close()
 
     def test_me(self):
-        me = json.loads(self.request("/me", **{"CF-Connecting-IP": "203.0.113.7", "CF-IPCountry": "IN", "CF-Ray": "abc-BOM"})[1])
+        headers = {
+            "CF-Connecting-IP": "203.0.113.7",
+            "CF-IPCountry": "IN",
+            "CF-IPCity": "Mumbai",
+            "CF-Region": "Maharashtra",
+            "CF-Region-Code": "MH",
+            "CF-Timezone": "Asia/Kolkata",
+            "CF-Ray": "abc-BOM",
+            "CF-Visitor": '{"scheme":"https"}',
+            "Accept-Encoding": "gzip, br, zstd",
+            "Sec-GPC": "1",
+            "Sec-CH-UA-Platform": '"Linux"',
+            "User-Agent": "TestBrowser/1.0",
+        }
+        url = f"http://127.0.0.1:{self.site.server_port}/me"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=5) as r:
+            self.assertTrue(r.headers["X-Server-Time"].isdigit())
+            self.assertEqual(len(r.headers["X-UA-Hash"]), 16)
+            me = json.loads(r.read())
         self.assertEqual((me["Your address"], me["Country"], me["Reached through"]), ("203.0.113.7", "IN", "BOM"))
+        self.assertEqual(me["IP version"], "IPv4 (private)")
+        self.assertEqual(me["City"], "Mumbai")
+        self.assertEqual(me["Region"], "Maharashtra (MH)")
+        self.assertEqual(me["Server time zone"], "Asia/Kolkata")
+        self.assertEqual(me["Protocol"], "HTTPS (HTTP/1.1)")
+        self.assertEqual(me["Privacy signal (HTTP)"], "Sec-GPC: 1")
+        self.assertIn("Platform=", me["Client hints (HTTP)"])
         self.assertNotIn("Country", json.loads(self.request("/me")[1]))
 
     def test_unknown_addresses(self):

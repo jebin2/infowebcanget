@@ -1,7 +1,7 @@
 """infowebcanget.voidall.com: shows visitors what their browser reveals about their device.
 
   GET  /                -> the page
-  GET  /me              -> what only the server can see: address, country, protocol
+  GET  /me              -> what only the server can see: address, country, headers, protocol
 
 The Floater tool (https://github.com/jebin2/infowebcanget#floater) also uses one-time addresses:
 
@@ -14,9 +14,14 @@ Reports are kept in memory only, and deleted once read or after five minutes.
 Visits to the front page are not kept or logged at all. Needs nothing but Python.
 """
 import argparse
+import gzip
+import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,17 +34,60 @@ MAX_SESSIONS = 1000
 MAX_PER_VISITOR = 20
 MAX_REPORT = 16384
 
-TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}
-# Read once at the start, so a request can never reach any other file.
-STATIC = {"/" + f.name: (TYPES[f.suffix], f.read_bytes())
-          for f in (Path(__file__).resolve().parent / "static").iterdir() if f.suffix in TYPES}
+TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml"}
+ACCEPT_CH = (
+    "Sec-CH-UA, Sec-CH-UA-Mobile, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version, "
+    "Sec-CH-UA-Model, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Full-Version-List, "
+    "Sec-CH-UA-Form-Factors, Sec-CH-UA-WoW64, Sec-CH-Prefers-Color-Scheme, "
+    "Sec-CH-Prefers-Reduced-Motion, Sec-CH-Prefers-Reduced-Transparency, "
+    "Sec-CH-DPR, Sec-CH-Viewport-Width, Device-Memory, Save-Data, Downlink, ECT, RTT"
+)
+CLIENT_HINT_HEADERS = (
+    ("Sec-CH-UA", "UA"),
+    ("Sec-CH-UA-Full-Version-List", "Full versions"),
+    ("Sec-CH-UA-Platform", "Platform"),
+    ("Sec-CH-UA-Platform-Version", "Platform version"),
+    ("Sec-CH-UA-Mobile", "Mobile"),
+    ("Sec-CH-UA-Model", "Model"),
+    ("Sec-CH-UA-Arch", "Arch"),
+    ("Sec-CH-UA-Bitness", "Bitness"),
+    ("Sec-CH-UA-WoW64", "WoW64"),
+    ("Sec-CH-UA-Form-Factors", "Form factors"),
+    ("Sec-CH-Prefers-Color-Scheme", "Theme"),
+    ("Sec-CH-Prefers-Reduced-Motion", "Reduced motion"),
+    ("Sec-CH-DPR", "DPR"),
+    ("Device-Memory", "Memory"),
+    ("Save-Data", "Save-Data"),
+    ("ECT", "ECT"),
+    ("RTT", "RTT"),
+    ("Downlink", "Downlink"),
+)
+CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "style-src-attr 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+def _pack_asset(kind, data):
+    gz = gzip.compress(data, compresslevel=9)
+    etag = '"' + hashlib.sha256(data).hexdigest()[:16] + '"'
+    return (kind, data, gz if len(gz) < len(data) else None, etag)
+
+
+# Read and pre-compress once at startup, so requests never touch disk or re-compress.
+STATIC = {
+    "/" + f.name: _pack_asset(TYPES[f.suffix], f.read_bytes())
+    for f in (Path(__file__).resolve().parent / "static").iterdir()
+    if f.suffix in TYPES
+}
 PAGE = STATIC.pop("/index.html")
 
 
 def clean(raw):
     """Only the expected fields, with the expected types. Raises on anything else."""
     numbers = {k: float(raw[k]) for k in ("width", "height", "scale", "pageWidth", "pageHeight", "touchPoints")}
-    if not all(0 <= n < 100000 for n in numbers.values()):
+    if not all(math.isfinite(n) and 0 <= n < 100000 for n in numbers.values()):
         raise ValueError("out of range")
     return numbers | {"details": clean_details(raw["details"])}
 
@@ -58,6 +106,34 @@ def clean_details(raw):
             for title, rows in raw.items()}
 
 
+def describe_ip(addr):
+    try:
+        parsed = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return ""
+    ver = f"IPv{parsed.version}"
+    if parsed.is_loopback:
+        return f"{ver} (loopback)"
+    if parsed.is_private:
+        return f"{ver} (private)"
+    return f"{ver} (public)"
+
+
+def parse_protocol(headers, request_version):
+    scheme = ""
+    cf_visitor = headers.get("CF-Visitor", "")
+    if cf_visitor:
+        try:
+            scheme = str(json.loads(cf_visitor).get("scheme", "")).upper()
+        except (ValueError, TypeError, AttributeError):
+            scheme = ""
+    if not scheme:
+        scheme = headers.get("X-Forwarded-Proto", "").split(",")[0].strip().upper()
+    if scheme and request_version:
+        return f"{scheme} ({request_version})"
+    return scheme or request_version
+
+
 class Sessions:
     """The codes handed out in the last minutes."""
 
@@ -73,8 +149,13 @@ class Sessions:
             mine = sum(s["visitor"] == visitor for s in self._live.values())
             if len(self._live) >= MAX_SESSIONS or mine >= MAX_PER_VISITOR:
                 return None
-            code = "".join(secrets.choice(LETTERS) for _ in range(CODE_LENGTH))
-            if code in self._live:
+            code = None
+            for _ in range(8):
+                candidate = "".join(secrets.choice(LETTERS) for _ in range(CODE_LENGTH))
+                if candidate not in self._live:
+                    code = candidate
+                    break
+            if not code:
                 return None
             secret = secrets.token_urlsafe(24)
             self._live[code] = {"visitor": visitor, "secret": secret, "made": self._clock(),
@@ -117,46 +198,105 @@ class Sessions:
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     timeout = 10
     server_version = "infowebcanget"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+    def do_HEAD(self):
+        self._handle_get(head_only=True)
+
     def do_GET(self):
+        self._handle_get(head_only=False)
+
+    def _handle_get(self, head_only=False):
         path = self.path.partition("?")[0]
         if path == "/":
-            return self.answer(200, *PAGE)
+            return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=head_only)
         if path in STATIC:
-            return self.answer(200, *STATIC[path])
+            return self.answer_asset(STATIC[path], cache="public, max-age=3600, must-revalidate", head_only=head_only)
         if path == "/me":
-            return self.answer_json(200, self.visitor_details())
+            extra = {"X-Server-Time": str(int(time.time() * 1000)), "Accept-CH": ACCEPT_CH}
+            ua = self.headers.get("User-Agent", "")
+            if ua:
+                extra["X-UA-Hash"] = hashlib.sha256(ua.encode("utf-8", "replace")).hexdigest()[:16]
+            return self.answer_json(200, self.visitor_details(), extra_headers=extra, head_only=head_only)
         if path.startswith("/result/"):
             result = self.server.sessions.result(path[len("/result/"):], self.headers.get("X-Secret", ""))
-            return self.answer_json(200, result) if result else self.answer_text(404, "not found")
-        if self.server.sessions.open(path[1:]):
-            return self.answer(200, *PAGE)
-        self.answer_text(404, "This address is unknown or has expired.")
+            return self.answer_json(200, result, head_only=head_only) if result else self.answer_text(404, "not found", head_only=head_only)
+        if not head_only and self.server.sessions.open(path[1:]):
+            return self.answer_asset(PAGE, cache="no-store", send_ch=True, head_only=False)
+        self.answer_text(404, "This address is unknown or has expired.", head_only=head_only)
 
     def visitor(self):
         # Behind Cloudflare every visitor comes from the tunnel; this header tells them apart.
         return self.headers.get("CF-Connecting-IP", self.client_address[0])
 
     def visitor_details(self):
-        """Only what the visitor's own request says. Cloudflare adds the country and the data centre."""
+        """Only what the visitor's own request says. Cloudflare adds location and data centre."""
+        ip = clean_text(self.visitor(), 120)
+        lat = clean_text(self.headers.get("CF-IPLatitude", ""), 30)
+        lon = clean_text(self.headers.get("CF-IPLongitude", ""), 30)
+        region = clean_text(self.headers.get("CF-Region", ""), 80)
+        region_code = clean_text(self.headers.get("CF-Region-Code", ""), 20)
+        if region and region_code and region_code != region:
+            region = f"{region} ({region_code})"
+
+        privacy = []
+        if self.headers.get("Sec-GPC") == "1":
+            privacy.append("Sec-GPC: 1")
+        if self.headers.get("DNT") == "1":
+            privacy.append("DNT: 1")
+
+        hints = []
+        for hdr, label in CLIENT_HINT_HEADERS:
+            val = self.headers.get(hdr, "").strip()
+            if val:
+                hints.append(f"{label}={clean_text(val, 60)}")
+
+        fetch_parts = [
+            f"{k}={clean_text(self.headers.get(h, ''), 30)}"
+            for h, k in (("Sec-Fetch-Site", "site"), ("Sec-Fetch-Mode", "mode"), ("Sec-Fetch-Dest", "dest"))
+            if self.headers.get(h)
+        ]
+
         found = {
-            "Your address": self.visitor(),
-            "Country": self.headers.get("CF-IPCountry", ""),
-            "Reached through": self.headers.get("CF-Ray", "").partition("-")[2],
-            "Preferred languages": self.headers.get("Accept-Language", ""),
+            "Your address": ip,
+            "IP version": describe_ip(ip),
+            "Country": clean_text(self.headers.get("CF-IPCountry", ""), 20),
+            "Continent": clean_text(self.headers.get("CF-IPContinent", ""), 20),
+            "Region": region,
+            "City": clean_text(self.headers.get("CF-IPCity", ""), 80),
+            "Postal code": clean_text(self.headers.get("CF-Postal-Code", ""), 30),
+            "Approximate coordinates": f"{lat}, {lon}" if lat and lon else "",
+            "Server time zone": clean_text(self.headers.get("CF-Timezone", ""), 60),
+            "Reached through": clean_text(self.headers.get("CF-Ray", "").partition("-")[2], 30),
+            "Protocol": clean_text(parse_protocol(self.headers, self.request_version), 40),
+            "Compression": clean_text(self.headers.get("Accept-Encoding", ""), 100),
+            "Preferred languages": clean_text(self.headers.get("Accept-Language", ""), 200),
+            "Privacy signal (HTTP)": ", ".join(privacy),
+            "Client hints (HTTP)": "; ".join(hints)[:380],
+            "Fetch metadata": ", ".join(fetch_parts),
         }
         return {k: v for k, v in found.items() if v and v != "XX"}
 
     def do_POST(self):
+        path = self.path.partition("?")[0]
         length = self.headers.get("Content-Length", "")
+        if length == "" and path == "/new" and "Transfer-Encoding" not in self.headers:
+            length = "0"
         if not (length.isascii() and length.isdigit()) or int(length) > MAX_REPORT:
             self.close_connection = True
             return self.answer_text(400, "bad request")
         body = self.rfile.read(int(length))
-        if self.path == "/new":
+        if path == "/new":
             made = self.server.sessions.create(self.visitor())
             if not made:
                 return self.answer_text(429, "too many")
@@ -165,36 +305,69 @@ class Handler(BaseHTTPRequestHandler):
             report = clean(json.loads(body))
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             return self.answer_text(400, "bad report")
-        if self.server.sessions.report(self.path[1:], report):
+        if self.server.sessions.report(path[1:], report):
             return self.answer_text(200, "ok")
         self.answer_text(404, "not found")
 
-    def answer_text(self, status, text):
-        self.answer(status, "text/plain", text.encode())
+    def _accepts_gzip(self):
+        return "gzip" in self.headers.get("Accept-Encoding", "").lower()
 
-    def answer_json(self, status, value):
-        self.answer(status, "application/json", json.dumps(value).encode())
+    def answer_asset(self, asset, cache="no-store", send_ch=False, head_only=False):
+        kind, raw, gz, etag = asset
+        extra = {"Vary": "Accept-Encoding"}
+        if cache != "no-store":
+            extra["ETag"] = etag
+            inm = self.headers.get("If-None-Match", "")
+            if inm and (inm.strip() == "*" or etag in inm):
+                return self.answer(304, kind, b"", cache=cache, extra_headers=extra, head_only=True)
+        if send_ch:
+            extra["Accept-CH"] = ACCEPT_CH
+        if gz is not None and self._accepts_gzip():
+            extra["Content-Encoding"] = "gzip"
+            return self.answer(200, kind, gz, cache=cache, extra_headers=extra, head_only=head_only)
+        return self.answer(200, kind, raw, cache=cache, extra_headers=extra, head_only=head_only)
 
-    def answer(self, status, kind, data):
+    def answer_text(self, status, text, head_only=False):
+        self.answer(status, "text/plain", text.encode(), head_only=head_only)
+
+    def answer_json(self, status, value, extra_headers=None, head_only=False):
+        data = json.dumps(value, separators=(",", ":")).encode()
+        headers = dict(extra_headers or {})
+        if len(data) > 512 and self._accepts_gzip():
+            data = gzip.compress(data, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+        self.answer(status, "application/json", data, extra_headers=headers, head_only=head_only)
+
+    def answer(self, status, kind, data, cache="no-store", extra_headers=None, head_only=False):
         self.send_response(status)
-        self.send_header("Content-Type", kind + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "
-                         "style-src-attr 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
-                         "frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "no-referrer")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not head_only and data:
+            self.wfile.write(data)
 
     def log_message(self, *args):
         pass  # keeps visitors' addresses and codes out of the logs
 
 
+class FastHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def make_server(address="127.0.0.1", port=7864):
-    server = ThreadingHTTPServer((address, port), Handler)
-    server.daemon_threads = True
+    server = FastHTTPServer((address, port), Handler)
     server.sessions = Sessions()
     return server
 

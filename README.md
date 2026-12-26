@@ -1,16 +1,17 @@
 # Info Web Can Get
 
 [infowebcanget.voidall.com](https://infowebcanget.voidall.com) shows what your browser tells every website about your device,
-without asking you: likely model, screen, system, browser, graphics, time zone, preferences and features.
+without asking permission: likely model, hardware, screen, GPU & WebGPU, audio & speech, installed fonts, browser & engine,
+fingerprints & privacy signals, time & locale, accessibility preferences, media codecs & DRM, platform APIs, and server-visible network headers.
 
 Nothing is saved. There are no cookies, analytics or third-party requests, and visits are not logged by the app.
-The page makes one small request to its own server, for the things only a server can see: your address, country
-and the data centre you were reached through.
+The page makes one small request to its own server (`/me`), for the things only a server can see: your IP address, country,
+data centre, HTTP protocol, compression, privacy headers and Client Hints, plus measured latency and clock skew.
 
 ## Limits
 
-Browsers do not reveal everything. An iPhone never names its model, so the page works it out from the screen
-and lists the models that share it. Values a browser hides are left out.
+Browsers do not reveal everything. iPhones and iPads never name their model, so the page narrows them down from screen
+geometry and scale. Values a browser hides or does not support are left out, and no permission prompts are ever triggered.
 
 ## Run it
 
@@ -22,14 +23,15 @@ Tests need Node 22 or newer too: `./check`
 
 ## How it is organised
 
-    static/device.js    works out the device from the browser's description, no page access
-    static/collect.js   everything the browser reveals, in groups
-    static/main.js      shows it, copies it, and sends it to Floater when asked
-    server.py           serves the page, /me, and the one-time addresses
+    static/device.js    works out the device, OS, browser and engine from browser signals, no page access
+    static/probes.js    deep zero-permission probes (WebGL, WebGPU, Canvas, Audio, Fonts, WebRTC, DRM, Permissions)
+    static/collect.js   organises everything the browser reveals into groups and builds Floater reports
+    static/main.js      progressive rendering, live filtering, text/JSON copy, and Floater reporting
+    server.py           HTTP/1.1 server with pre-compressed gzip assets, ETags, /me telemetry, and one-time codes
     deploy.sh           installs it as a service behind a Cloudflare Tunnel
 
 To show something new, add a row to a group in `collect.js`. A row without a value is left out.
-New iPhones go in the table at the top of `device.js`.
+New iPhones and iPads go in the tables at the top of `device.js`.
 
 ## Floater
 
