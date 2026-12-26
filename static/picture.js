@@ -15,6 +15,20 @@ async function smaller(file) {
     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("no picture"))), "image/jpeg", 0.85));
 }
 
+// Takes the picture out of the clipboard, so that a later paste cannot send it again by mistake.
+// Browsers allow this only while they handle the paste itself.
+function emptyClipboard() {
+  const text = "Picture sent";
+  const old = () => {
+    const put = (event) => { event.preventDefault(); event.clipboardData.setData("text/plain", text); };
+    document.addEventListener("copy", put, { once: true });
+    document.execCommand("copy");
+    document.removeEventListener("copy", put);
+  };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(old);
+  else old();
+}
+
 addEventListener("paste", async (event) => {
   event.preventDefault();
   if (sent) return;
@@ -24,6 +38,7 @@ addEventListener("paste", async (event) => {
     return;
   }
   sent = true;
+  emptyClipboard();
   status.textContent = "Sending...";
   try {
     const answer = await fetch(location.pathname, { method: "POST", body: await smaller(file) });
@@ -31,7 +46,7 @@ addEventListener("paste", async (event) => {
     status.textContent = "Sent. You can close this page.";
   } catch {
     sent = false;
-    status.textContent = "Could not send the picture. Paste it again.";
+    status.textContent = "Could not send the picture. Copy it again, then paste.";
   }
 });
 
