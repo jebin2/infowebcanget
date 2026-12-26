@@ -1,7 +1,7 @@
 // Renders what collect.js and /me reveal progressively, supports live behavior tracking,
 // inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
 import { clientNetwork, collect, collectSlow, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
-import { createBehaviorTracker, runOptInProbe } from "/probes.js";
+import { createBehaviorTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, runAllOptInProbes, runOptInProbe } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
 const oneTime = /^\/[a-z]{6}$/.test(location.pathname);
@@ -327,18 +327,84 @@ byId("diff-run").addEventListener("click", () => {
 });
 
 // Wire opt-in permission sandbox buttons (NEVER triggered automatically).
+function applyOptInResult(kind, res) {
+  const resultEl = byId(`optin-${kind}`);
+  if (resultEl) {
+    resultEl.textContent = res.text;
+    resultEl.classList.toggle("sandbox-ok", Boolean(res.ok));
+  }
+  if (res.rows && Object.keys(res.rows).length) {
+    extra.unlocked = { ...(extra.unlocked || {}), ...res.rows };
+    scheduleRender();
+  }
+}
+
+async function refreshPermissionRows() {
+  const [perms, devs] = await Promise.all([
+    probePermissions().catch(() => null),
+    probeMediaDevices().catch(() => null),
+  ]);
+  if (perms) extra.permissions = perms;
+  if (devs) extra.mediaDevices = devs;
+  scheduleRender();
+}
+
 for (const btn of document.querySelectorAll("[data-optin]")) {
   btn.addEventListener("click", async () => {
     const kind = btn.dataset.optin;
     const resultEl = byId(`optin-${kind}`);
     resultEl.textContent = "Requesting…";
     try {
-      resultEl.textContent = await runOptInProbe(kind);
+      const res = await runOptInProbe(kind);
+      applyOptInResult(kind, res);
     } catch (err) {
-      resultEl.textContent = `Blocked or failed (${err?.message || err})`;
+      applyOptInResult(kind, { ok: false, text: `Blocked or failed (${err?.message || err})` });
     }
+    refreshPermissionRows();
   });
 }
+
+let unlockingAll = false;
+async function unlockAllHandler() {
+  if (unlockingAll) return;
+  unlockingAll = true;
+  const headerBtn = byId("unlock-all");
+  const drawerBtn = byId("unlock-all-drawer");
+  const sandbox = byId("sandbox");
+  sandbox.open = true;
+
+  for (const { id } of OPT_IN_PROBES) {
+    const el = byId(`optin-${id}`);
+    if (el) el.textContent = "Requesting…";
+  }
+
+  let done = 0;
+  let granted = 0;
+  const total = OPT_IN_PROBES.length;
+  const setLabels = (text) => {
+    if (headerBtn) headerBtn.textContent = text;
+    if (drawerBtn) drawerBtn.textContent = text;
+  };
+  setLabels(`Unlocking 0/${total}…`);
+
+  // Must invoke synchronously inside the click handler to keep browser user activation.
+  await runAllOptInProbes((id, res) => {
+    done++;
+    if (res.ok) granted++;
+    applyOptInResult(id, res);
+    setLabels(done < total ? `Unlocking ${done}/${total}…` : `Unlocked (${granted}/${total})`);
+  });
+
+  await refreshPermissionRows();
+  unlockingAll = false;
+  if (granted > 0) {
+    const sec = byId("sec-unlocked-with-permission");
+    sec?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+byId("unlock-all")?.addEventListener("click", unlockAllHandler);
+byId("unlock-all-drawer")?.addEventListener("click", unlockAllHandler);
 
 const filterInput = byId("filter");
 filterInput.addEventListener("input", () => {

@@ -26,7 +26,8 @@
       <p id="status" role="status"></p>
       <div class="controls" id="controls" hidden>
         <input id="filter" type="search" placeholder="Filter signals… (press /)" aria-label="Filter signals" autocomplete="off" spellcheck="false">
-        <button id="copy" type="button">Copy text</button>
+        <button id="unlock-all" type="button" class="unlock-btn" title="Ask browser permissions to unlock GPS, local fonts, camera/mic names, monitors, clipboard, MIDI & motion">Unlock all info</button>
+        <button id="copy" type="button" class="secondary">Copy text</button>
         <button id="copy-json" type="button" class="secondary">Copy JSON</button>
         <button id="snapshot" type="button" class="secondary">Pin snapshot</button>
         <button id="diff-toggle" type="button" class="secondary">Compare JSON</button>
@@ -50,7 +51,10 @@
 
   <details class="sandbox" id="sandbox">
     <summary>Try permission-gated APIs <span>(opt-in — nothing runs unless you click)</span></summary>
-    <p class="sandbox-note">Everything above is read silently without asking. Click any button below to see how much more a single "Allow" prompt exposes:</p>
+    <div class="sandbox-bar">
+      <p class="sandbox-note">Everything above is read silently without asking. Click <strong>Unlock all info</strong> for one-click access to every permission-gated signal, or test them individually:</p>
+      <button type="button" id="unlock-all-drawer">Unlock all (ask all)</button>
+    </div>
     <div class="sandbox-grid">
       <div class="sandbox-item">
         <button type="button" class="secondary" data-optin="geolocation">Location (GPS)</button>
@@ -65,7 +69,7 @@
         <span id="optin-multiScreen" class="sandbox-out">Not requested</span>
       </div>
       <div class="sandbox-item">
-        <button type="button" class="secondary" data-optin="mediaLabels">Camera &amp; mic names</button>
+        <button type="button" class="secondary" data-optin="mediaLabels">Camera &amp; mic details</button>
         <span id="optin-mediaLabels" class="sandbox-out">Not requested</span>
       </div>
       <div class="sandbox-item">
@@ -75,6 +79,14 @@
       <div class="sandbox-item">
         <button type="button" class="secondary" data-optin="motion">Gyroscope / compass</button>
         <span id="optin-motion" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="midi">MIDI devices</button>
+        <span id="optin-midi" class="sandbox-out">Not requested</span>
+      </div>
+      <div class="sandbox-item">
+        <button type="button" class="secondary" data-optin="notifications">Notifications</button>
+        <span id="optin-notifications" class="sandbox-out">Not requested</span>
       </div>
     </div>
   </details>

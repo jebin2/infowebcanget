@@ -856,9 +856,20 @@ export function createBehaviorTracker(onUpdate) {
 
 // ── Opt-In Permission-Gated Sandbox (ONLY runs when user explicitly clicks!) ──
 
+export const OPT_IN_PROBES = [
+  { id: "geolocation", label: "Location (GPS)" },
+  { id: "localFonts", label: "All installed fonts" },
+  { id: "multiScreen", label: "All monitors" },
+  { id: "mediaLabels", label: "Camera & mic details" },
+  { id: "clipboard", label: "Clipboard text" },
+  { id: "motion", label: "Gyroscope / compass" },
+  { id: "midi", label: "MIDI devices" },
+  { id: "notifications", label: "Notifications" },
+];
+
 export async function runOptInProbe(kind) {
   if (kind === "geolocation") {
-    if (!navigator.geolocation) return "Geolocation API unavailable here.";
+    if (!navigator.geolocation) return { ok: false, text: "Geolocation API unavailable here." };
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
@@ -868,32 +879,38 @@ export async function runOptInProbe(kind) {
             `±${Math.round(c.accuracy)} m`,
           ];
           if (c.altitude !== null) parts.push(`alt ${Math.round(c.altitude)} m`);
+          if (c.heading !== null && !Number.isNaN(c.heading)) parts.push(`heading ${Math.round(c.heading)}°`);
           if (c.speed !== null && c.speed > 0) parts.push(`${(c.speed * 3.6).toFixed(1)} km/h`);
-          resolve(parts.join(" · "));
+          const text = parts.join(" · ");
+          resolve({ ok: true, text, rows: { "GPS location": text } });
         },
-        (err) => resolve(`Denied or failed (${err.message})`),
-        { enableHighAccuracy: true, timeout: 10000 }
+        (err) => resolve({ ok: false, text: `Denied or failed (${err.message})` }),
+        { enableHighAccuracy: true, timeout: 15000 }
       );
     });
   }
 
   if (kind === "localFonts") {
-    if (!window.queryLocalFonts) return "Local Font Access API not supported in this browser (Chromium desktop only).";
+    if (!window.queryLocalFonts) return { ok: false, text: "Local Font Access API not supported in this browser (Chromium desktop only)." };
     const fonts = await window.queryLocalFonts();
+    if (!fonts.length) return { ok: false, text: "Permission denied or 0 fonts returned." };
     const families = [...new Set(fonts.map((f) => f.family))];
-    return `${fonts.length} font faces across ${families.length} families: ${families.slice(0, 12).join(", ")}${families.length > 12 ? ` (+${families.length - 12} more)` : ""}`;
+    const text = `${fonts.length} font faces across ${families.length} families: ${families.slice(0, 14).join(", ")}${families.length > 14 ? ` (+${families.length - 14} more)` : ""}`;
+    return { ok: true, text, rows: { "All installed fonts": text } };
   }
 
   if (kind === "multiScreen") {
-    if (!window.getScreenDetails) return "Window Management API not supported in this browser (Chromium desktop only).";
+    if (!window.getScreenDetails) return { ok: false, text: "Window Management API not supported in this browser (Chromium desktop only)." };
     const details = await window.getScreenDetails();
-    return details.screens.map((sc, i) =>
-      `#${i + 1} ${sc.label || "Display"}: ${sc.width}×${sc.height} @${sc.devicePixelRatio}×${sc.isPrimary ? " (primary)" : ""}`
-    ).join(" · ");
+    const text = details.screens.map((sc, i) => {
+      const tags = [sc.isPrimary && "primary", sc.isInternal && "built-in"].filter(Boolean).join(", ");
+      return `#${i + 1} ${sc.label || "Display"}: ${sc.width}×${sc.height} @${sc.devicePixelRatio}×${tags ? ` (${tags})` : ""}`;
+    }).join(" · ");
+    return { ok: true, text, rows: { "Connected monitors": text } };
   }
 
   if (kind === "mediaLabels") {
-    if (!navigator.mediaDevices?.getUserMedia) return "MediaDevices API unavailable.";
+    if (!navigator.mediaDevices?.getUserMedia) return { ok: false, text: "MediaDevices API unavailable." };
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
@@ -901,44 +918,115 @@ export async function runOptInProbe(kind) {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     }
     try {
+      const rows = {};
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) {
+        const st = vTrack.getSettings?.() || {};
+        const spec = [
+          st.width && st.height && `${st.width}×${st.height}`,
+          st.frameRate && `${Math.round(st.frameRate)} fps`,
+          st.facingMode,
+        ].filter(Boolean).join(", ");
+        rows["Active camera"] = `${vTrack.label || "Camera"}${spec ? ` (${spec})` : ""}`;
+      }
+      const aTrack = stream.getAudioTracks()[0];
+      if (aTrack) {
+        const st = aTrack.getSettings?.() || {};
+        const spec = [
+          st.sampleRate && `${st.sampleRate} Hz`,
+          st.channelCount && `${st.channelCount} ch`,
+        ].filter(Boolean).join(", ");
+        rows["Active microphone"] = `${aTrack.label || "Microphone"}${spec ? ` (${spec})` : ""}`;
+      }
       const devices = await navigator.mediaDevices.enumerateDevices();
       const named = devices.filter((d) => d.label).map((d) => `${d.kind.replace("input", "").replace("output", " out")}: ${d.label}`);
-      return named.length ? named.join(" · ") : "Granted, no labeled devices returned.";
+      if (named.length) rows["All media devices"] = named.join(" · ");
+      const text = named.length ? named.join(" · ") : "Granted, no labeled devices returned.";
+      return { ok: true, text, rows };
     } finally {
       stream?.getTracks().forEach((t) => t.stop());
     }
   }
 
   if (kind === "clipboard") {
-    if (!navigator.clipboard?.readText) return "Clipboard readText unavailable here.";
-    const text = await navigator.clipboard.readText();
-    if (!text) return "Clipboard is empty (or non-text).";
-    return `${text.length} chars: "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`;
+    if (!navigator.clipboard?.readText) return { ok: false, text: "Clipboard readText unavailable here." };
+    const clip = await navigator.clipboard.readText();
+    const text = clip
+      ? `${clip.length} chars: "${clip.slice(0, 80)}${clip.length > 80 ? "…" : ""}"`
+      : "Clipboard is empty (or non-text).";
+    return { ok: true, text, rows: { "Clipboard": text } };
   }
 
   if (kind === "motion") {
     if (typeof DeviceOrientationEvent?.requestPermission === "function") {
       const res = await DeviceOrientationEvent.requestPermission();
-      if (res !== "granted") return `Permission ${res}.`;
+      if (res !== "granted") return { ok: false, text: `Permission ${res}.` };
     }
     return new Promise((resolve) => {
       let done = false;
-      const finish = (msg) => {
+      const finish = (res) => {
         if (done) return;
         done = true;
         removeEventListener("deviceorientation", onOrient);
-        resolve(msg);
+        resolve(res);
       };
       const onOrient = (e) => {
         if (e.alpha === null && e.beta === null && e.gamma === null) return;
-        finish(`Compass α=${Math.round(e.alpha || 0)}°, tilt β=${Math.round(e.beta || 0)}°, roll γ=${Math.round(e.gamma || 0)}°`);
+        const text = `Compass α=${Math.round(e.alpha || 0)}°, tilt β=${Math.round(e.beta || 0)}°, roll γ=${Math.round(e.gamma || 0)}°`;
+        finish({ ok: true, text, rows: { "Gyroscope / compass": text } });
       };
       addEventListener("deviceorientation", onOrient);
-      setTimeout(() => finish("No orientation sensor data received (typical on desktops)."), 1500);
+      setTimeout(() => finish({ ok: false, text: "No orientation sensor data received (typical on desktops)." }), 1500);
     });
   }
 
-  return "Unknown probe.";
+  if (kind === "midi") {
+    if (!navigator.requestMIDIAccess) return { ok: false, text: "Web MIDI API unavailable here." };
+    const access = await navigator.requestMIDIAccess();
+    const ins = [...access.inputs.values()].map((d) => d.name || "MIDI in");
+    const outs = [...access.outputs.values()].map((d) => d.name || "MIDI out");
+    const list = [...ins, ...outs];
+    const text = list.length ? `${list.length} device(s): ${list.join(", ")}` : "Granted (0 MIDI devices connected)";
+    return { ok: true, text, rows: { "MIDI devices": text } };
+  }
+
+  if (kind === "notifications") {
+    if (!("Notification" in window) || !Notification.requestPermission) {
+      return { ok: false, text: "Notifications API unavailable here." };
+    }
+    const perm = await Notification.requestPermission();
+    const ok = perm === "granted";
+    return {
+      ok,
+      text: ok ? "Granted" : `Permission ${perm}`,
+      rows: ok ? { "Notifications": "Granted" } : undefined,
+    };
+  }
+
+  return { ok: false, text: "Unknown probe." };
+}
+
+// Starts every opt-in permission probe synchronously inside the click gesture
+// so browser transient user activation applies across all prompts.
+export async function runAllOptInProbes(onEach) {
+  const results = {};
+  const tasks = OPT_IN_PROBES.map(({ id }) => {
+    let promise;
+    try {
+      promise = Promise.resolve(runOptInProbe(id));
+    } catch (err) {
+      promise = Promise.resolve({ ok: false, text: `Blocked or failed (${err?.message || err})` });
+    }
+    return promise
+      .catch((err) => ({ ok: false, text: `Blocked or failed (${err?.message || err})` }))
+      .then((res) => {
+        results[id] = res;
+        if (typeof onEach === "function") onEach(id, res, results);
+        return res;
+      });
+  });
+  await Promise.all(tasks);
+  return results;
 }
 
 // ── Composite Fingerprint & Math / libm Signature ─────────────────────────────

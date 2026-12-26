@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { aspectRatioLabel, engineName, identify, inAppBrowser, ipadModel, iphoneModel } from "../static/device.js";
-import { fastHash, probeMathFingerprint } from "../static/probes.js";
+import { fastHash, OPT_IN_PROBES, probeMathFingerprint, runAllOptInProbes } from "../static/probes.js";
 
 const IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 
@@ -34,6 +34,17 @@ test("fastHash and math fingerprint are deterministic", () => {
   assert.match(fastHash("abc"), /^[0-9a-f]{16}$/);
   assert.match(probeMathFingerprint(), /^[0-9a-f]{12}$/);
   assert.equal(probeMathFingerprint(), probeMathFingerprint());
+});
+
+test("runAllOptInProbes resolves every probe cleanly without throwing", async () => {
+  const seen = [];
+  const results = await runAllOptInProbes((id, res) => {
+    seen.push(id);
+    assert.equal(typeof res.ok, "boolean");
+    assert.equal(typeof res.text, "string");
+  });
+  assert.equal(seen.length, OPT_IN_PROBES.length);
+  assert.equal(Object.keys(results).length, OPT_IN_PROBES.length);
 });
 
 test("engine and in-app browser detection", () => {

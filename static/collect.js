@@ -337,6 +337,12 @@ const GROUPS = {
     ];
   },
 
+  "Unlocked (with permission)": (ctx) => {
+    const unlocked = ctx.extra.unlocked;
+    if (!unlocked) return [];
+    return Object.entries(unlocked).map(([label, value]) => [label, () => value]);
+  },
+
   "Behavior (live)": (ctx) => {
     const b = ctx.extra.behavior;
     if (!b) return [];
@@ -618,6 +624,7 @@ export function collect(extra = {}, networkMeta = {}, net = {}) {
 export function floaterReport(extra = {}) {
   const details = collect(extra);
   delete details["Behavior (live)"];
+  delete details["Unlocked (with permission)"];
   for (const rows of Object.values(details)) {
     for (const [k, v] of Object.entries(rows)) {
       if (v.length > 390) rows[k] = v.slice(0, 387) + "...";

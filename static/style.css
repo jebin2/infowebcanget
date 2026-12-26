@@ -234,7 +234,8 @@ dd.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .sandbox summary { cursor: pointer; font-weight: 600; font-size: .95rem; }
 .sandbox summary span { color: var(--quiet); font-weight: 400; font-size: .86rem; }
-.sandbox-note { color: var(--quiet); font-size: .88rem; margin: .65rem 0 .85rem; }
+.sandbox-bar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; margin: .65rem 0 .85rem; }
+.sandbox-note { color: var(--quiet); font-size: .88rem; margin: 0; flex: 1 1 20rem; }
 .sandbox-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: .75rem; }
 .sandbox-item {
   display: flex;
@@ -247,6 +248,7 @@ dd.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .sandbox-item button { align-self: flex-start; min-height: 2.1rem; padding: .35rem .7rem; font-size: .84rem; }
 .sandbox-out { font-size: .84rem; color: var(--quiet); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.sandbox-out.sandbox-ok { color: var(--ink); font-weight: 500; }
 
 .empty {
   color: var(--quiet);
