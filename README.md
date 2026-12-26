@@ -12,6 +12,13 @@ country, data centre, HTTP protocol, privacy headers and Client Hints, plus meas
 jitter and clock skew. An optional collapsed sandbox at the bottom lets you explicitly click to test what permission-gated
 APIs expose when you click "Allow".
 
+## From a terminal
+
+    curl https://infowebcanget.voidall.com/myinfo
+
+shows what the server sees of your request. `/me` gives the same as JSON. Screen, model, graphics and the like need
+a browser, because the page reads them on the device.
+
 ## Limits
 
 Browsers do not reveal everything. iPhones and iPads never name their model, so the page narrows them down from screen

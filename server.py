@@ -2,6 +2,7 @@
 
   GET  /                -> the page (with server-rendered <noscript> telemetry)
   GET  /me              -> what only the server can see: address, country, headers, protocol
+  GET  /myinfo          -> the same as readable lines, for curl
   GET  /ping            -> 204 No Content for lightweight latency/jitter measurement
 
 The Floater tool (https://github.com/jebin2/infowebcanget#floater) also uses one-time addresses:
@@ -262,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             if ua:
                 extra["X-UA-Hash"] = hashlib.sha256(ua.encode("utf-8", "replace")).hexdigest()[:16]
             return self.answer_json(200, self.visitor_details(), extra_headers=extra, head_only=head_only)
+        if path == "/myinfo":
+            return self.answer_text(200, self.visitor_lines(), head_only=head_only)
         if path.startswith("/result/"):
             result = self.server.sessions.result(path[len("/result/"):], self.headers.get("X-Secret", ""))
             return self.answer_json(200, result, head_only=head_only) if result else self.answer_text(404, "not found", head_only=head_only)
@@ -346,6 +349,15 @@ class Handler(BaseHTTPRequestHandler):
             "Fetch metadata": ", ".join(fetch_parts),
         }
         return {k: v for k, v in found.items() if v and v != "XX"}
+
+    def visitor_lines(self):
+        rows = self.visitor_details()
+        agent = clean_text(self.headers.get("User-Agent", ""), 300)
+        if agent:
+            rows["Browser or tool"] = agent
+        width = max(map(len, rows)) + 2
+        lines = [f"{label + ':':<{width}}{value}" for label, value in rows.items()]
+        return "\n".join([*lines, "", "Open this site in a browser to see what your device reveals too.", ""])
 
     def do_POST(self):
         path = self.path.partition("?")[0]

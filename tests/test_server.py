@@ -137,6 +137,17 @@ class SiteTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_myinfo(self):
+        status, body = self.request("/myinfo", **{
+            "CF-Connecting-IP": "203.0.113.7", "CF-IPCountry": "IN", "User-Agent": "curl/8.0\x1b[31m"})
+        text = body.decode()
+        self.assertEqual(status, 200)
+        self.assertRegex(text, r"(?m)^Your address: +203\.0\.113\.7$")
+        self.assertRegex(text, r"(?m)^Country: +IN$")
+        self.assertRegex(text, r"(?m)^Browser or tool: +curl/8\.0")
+        self.assertNotIn("\x1b", text, "a terminal must not get control codes")
+        self.assertTrue(text.endswith("\n"))
+
     def test_me(self):
         headers = {
             "CF-Connecting-IP": "203.0.113.7",

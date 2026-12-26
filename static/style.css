@@ -257,6 +257,7 @@ dd.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   column-span: all;
 }
 footer { margin-top: 1.5rem; color: var(--quiet); font-size: .9rem; }
+footer code { overflow-wrap: anywhere; }
 a { color: var(--accent); }
 
 @media (max-width: 34rem) {
