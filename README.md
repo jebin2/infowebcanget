@@ -5,7 +5,8 @@ See what any website can learn about your device, without asking you.
 **Try it: [infowebcanget.voidall.com](https://infowebcanget.voidall.com)**
 
 It shows your likely device, screen, graphics, browser, fonts, time zone, network and more.
-Nothing is saved, and nothing is sent to other companies.
+Nothing is saved to disk. The visitor's address is looked up in public DNS to find its name, and forgotten about ten minutes later.
+Nothing else is sent to anyone.
 
 ## Use it
 

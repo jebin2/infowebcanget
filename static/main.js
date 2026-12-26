@@ -16,7 +16,7 @@ const CF_POPS = {
 
 const MONO_LABELS = new Set([
   "Composite ID", "Canvas hash", "WebGL hash", "3D render hash", "Audio hash", "Font hash",
-  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint", "Header-order hash",
+  "DOMRect hash", "Math / libm hash", "Audio fingerprint", "Font fingerprint",
   "Your address", "Reverse DNS", "Full description", "Approximate coordinates", "OS accent colour",
 ]);
 

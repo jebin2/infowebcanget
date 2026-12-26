@@ -39,6 +39,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -335,19 +336,11 @@ func (s *sessions) notify(one *session) {
 	one.changed = make(chan struct{})
 }
 
-func (s *sessions) sweep(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.lock.Lock()
-			s.forgetOld()
-			s.lock.Unlock()
-		}
-	}
+// sweep forgets what is too old, so that nothing stays in memory just because nobody visits.
+func (s *sessions) sweep() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.forgetOld()
 }
 
 func (s *sessions) open(code string) (what kind, ok bool) {
@@ -558,112 +551,7 @@ func zipPooled(data []byte) []byte {
 	return out.Bytes()
 }
 
-// ── Wire HTTP header-order fingerprint & PTR reverse DNS ──────────────────────
-
-type headerStateKey struct{}
-
-type connHeaderState struct {
-	mu        sync.Mutex
-	capturing bool
-	lineDone  bool
-	line      []byte
-	names     []string
-	latest    string
-}
-
-func newConnHeaderState() *connHeaderState {
-	return &connHeaderState{capturing: true}
-}
-
-func (c *connHeaderState) arm() {
-	c.mu.Lock()
-	c.capturing = true
-	c.lineDone = false
-	c.line = c.line[:0]
-	c.names = c.names[:0]
-	c.mu.Unlock()
-}
-
-func (c *connHeaderState) hash() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.latest
-}
-
-func (c *connHeaderState) feed(buf []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.capturing {
-		return
-	}
-	for _, b := range buf {
-		if b == '\r' {
-			continue
-		}
-		if b != '\n' {
-			if len(c.line) < 256 {
-				c.line = append(c.line, b)
-			}
-			continue
-		}
-		if !c.lineDone {
-			// Skip HTTP request line (e.g. "GET /me HTTP/1.1").
-			c.lineDone = true
-			c.line = c.line[:0]
-			continue
-		}
-		if len(c.line) == 0 {
-			// End of header block.
-			if len(c.names) > 0 {
-				sum := sha256.Sum256([]byte(strings.Join(c.names, ",")))
-				c.latest = fmt.Sprintf("%s (%d headers)", hex.EncodeToString(sum[:])[:12], len(c.names))
-			} else {
-				c.latest = ""
-			}
-			c.capturing = false
-			return
-		}
-		if colon := bytes.IndexByte(c.line, ':'); colon > 0 && len(c.names) < 128 {
-			name := string(bytes.TrimSpace(c.line[:colon]))
-			if !strings.HasPrefix(strings.ToLower(name), "cf-") {
-				c.names = append(c.names, name)
-			}
-		}
-		c.line = c.line[:0]
-	}
-}
-
-type headerTrackConn struct {
-	net.Conn
-	state *connHeaderState
-}
-
-func (c *headerTrackConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.state.feed(p[:n])
-	}
-	return n, err
-}
-
-type headerOrderListener struct {
-	net.Listener
-}
-
-func (l headerOrderListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return &headerTrackConn{Conn: c, state: newConnHeaderState()}, nil
-}
-
-func headerOrderHash(r *http.Request) string {
-	if st, ok := r.Context().Value(headerStateKey{}).(*connHeaderState); ok && st != nil {
-		return st.hash()
-	}
-	return ""
-}
+// ── Reverse DNS ───────────────────────────────────────────────────────────────
 
 // RFC 5737 & RFC 3849 documentation ranges (never perform reverse DNS on these).
 var docPrefixes = []netip.Prefix{
@@ -709,6 +597,18 @@ func newPTRCache(clock func() time.Time) *ptrCache {
 	}
 }
 
+// sweep forgets addresses that are too old.
+func (p *ptrCache) sweep() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.forgetOld()
+}
+
+func (p *ptrCache) forgetOld() {
+	now := p.clock()
+	maps.DeleteFunc(p.items, func(_ string, e ptrEntry) bool { return !now.Before(e.expires) })
+}
+
 func (p *ptrCache) get(ctx context.Context, ip string) string {
 	if p == nil || !isPublicIP(ip) {
 		return ""
@@ -731,11 +631,13 @@ func (p *ptrCache) get(ctx context.Context, ip string) string {
 
 	p.mu.Lock()
 	if len(p.items) >= 512 {
-		for k, v := range p.items {
-			if !now.Before(v.expires) || len(p.items) >= 512 {
-				delete(p.items, k)
-			}
+		p.forgetOld()
+	}
+	for k := range p.items { // still full: drop any
+		if len(p.items) < 512 {
+			break
 		}
+		delete(p.items, k)
 	}
 	p.items[ip] = ptrEntry{host: host, expires: now.Add(10 * time.Minute)}
 	p.mu.Unlock()
@@ -853,7 +755,6 @@ func (s *site) visitorDetails(r *http.Request) rows {
 		{"TLS", strings.Join(tls, " · ")},
 		{"Compression", header("Accept-Encoding", 100)},
 		{"Preferred languages", header("Accept-Language", 200)},
-		{"Header-order hash", headerOrderHash(r)},
 		{"Privacy signal (HTTP)", strings.Join(privacy, ", ")},
 		{"Client hints (HTTP)", cleanText(strings.Join(hints, "; "), 380)},
 		{"Fetch metadata", strings.Join(fetch, ", ")},
@@ -929,9 +830,6 @@ func newSite(folder fs.FS, clock func() time.Time) (*site, error) {
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if st, ok := r.Context().Value(headerStateKey{}).(*connHeaderState); ok && st != nil {
-		defer st.arm()
-	}
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -1113,6 +1011,22 @@ func answer(w http.ResponseWriter, r *http.Request, status int, kind string, dat
 	}
 }
 
+// every runs the jobs again and again until ctx ends.
+func every(ctx context.Context, interval time.Duration, jobs ...func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, job := range jobs {
+				job()
+			}
+		}
+	}
+}
+
 func runServer(ctx context.Context, addr string, handler http.Handler) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -1129,16 +1043,10 @@ func runServerOnListener(ctx context.Context, ln net.Listener, handler http.Hand
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       2 * time.Minute, // longer than the tunnel keeps its connections, so it never meets a closed one
 		MaxHeaderBytes:    64 << 10,
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			if tc, ok := c.(*headerTrackConn); ok {
-				return context.WithValue(ctx, headerStateKey{}, tc.state)
-			}
-			return ctx
-		},
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := server.Serve(headerOrderListener{ln}); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -1166,7 +1074,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go handler.sessions.sweep(ctx, time.Minute)
+	go every(ctx, time.Minute, handler.sessions.sweep, handler.ptr.sweep)
 	if err := runServer(ctx, fmt.Sprintf("127.0.0.1:%d", *port), handler); err != nil {
 		log.Fatal(err)
 	}

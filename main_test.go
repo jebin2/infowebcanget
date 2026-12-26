@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -551,60 +550,6 @@ func TestLongPollResult(t *testing.T) {
 	}
 }
 
-func TestHeaderOrderFingerprint(t *testing.T) {
-	static, err := fs.Sub(embedded, "static")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := newSite(static, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go runServerOnListener(ctx, ln, s)
-
-	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	br := bufio.NewReader(conn)
-
-	sendRaw := func(rawReq string) map[string]string {
-		t.Helper()
-		if _, err := io.WriteString(conn, rawReq); err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		var out map[string]string
-		if err := json.Unmarshal(body, &out); err != nil {
-			t.Fatalf("bad json %q: %v", body, err)
-		}
-		return out
-	}
-
-	// Two requests on the same HTTP/1.1 Keep-Alive connection with different header orders.
-	r1 := sendRaw("GET /me HTTP/1.1\r\nHost: example\r\nUser-Agent: A\r\nAccept-Language: en\r\n\r\n")
-	r2 := sendRaw("GET /me HTTP/1.1\r\nHost: example\r\nAccept-Language: en\r\nUser-Agent: A\r\n\r\n")
-	h1, h2 := r1["Header-order hash"], r2["Header-order hash"]
-	if !regexp.MustCompile(`^[0-9a-f]{12} \(3 headers\)$`).MatchString(h1) {
-		t.Fatalf("unexpected header-order hash %q", h1)
-	}
-	if h1 == h2 {
-		t.Errorf("different header orders produced identical hash: %q", h1)
-	}
-}
-
 func TestReverseDNSPTR(t *testing.T) {
 	now := time.Now()
 	cache := newPTRCache(func() time.Time { return now })
@@ -629,6 +574,15 @@ func TestReverseDNSPTR(t *testing.T) {
 	if got := cache.get(context.Background(), "8.8.8.8"); got != "dns.google" || calls.Load() != 1 {
 		t.Fatalf("cache miss: got %q calls=%d", got, calls.Load())
 	}
+	// Addresses are forgotten after ten minutes, and not before.
+	now = now.Add(9 * time.Minute)
+	if cache.sweep(); len(cache.items) != 1 {
+		t.Error("forgotten too early")
+	}
+	now = now.Add(time.Minute)
+	if cache.sweep(); len(cache.items) != 0 {
+		t.Error("an old address stayed in memory")
+	}
 }
 
 func TestSessionSweeper(t *testing.T) {
@@ -643,7 +597,7 @@ func TestSessionSweeper(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		s.sweep(ctx, 10*time.Millisecond)
+		every(ctx, 10*time.Millisecond, s.sweep)
 		close(done)
 	}()
 	mu.Lock()
