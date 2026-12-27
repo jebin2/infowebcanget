@@ -72,7 +72,11 @@ const (
 )
 
 var types = map[string]string{
-	".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml",
+	".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png",
+}
+
+func isTextType(kind string) bool {
+	return strings.HasPrefix(kind, "text/") || kind == "application/json" || strings.HasSuffix(kind, "+xml")
 }
 
 var clientHints = []row{
@@ -445,13 +449,18 @@ func loadStatic(folder fs.FS) (map[string]asset, error) {
 	version := hex.EncodeToString(all.Sum(nil))[:10]
 	assets := map[string]asset{}
 	for address, data := range files {
-		for other := range files {
-			data = bytes.ReplaceAll(data, []byte(`"`+other+`"`), []byte(`"`+other+`?v=`+version+`"`))
+		kind := types[path.Ext(address)]
+		var zipped []byte
+		if isTextType(kind) {
+			for other := range files {
+				data = bytes.ReplaceAll(data, []byte(`"`+other+`"`), []byte(`"`+other+`?v=`+version+`"`))
+			}
+			zipped = zip(data, gzip.BestCompression)
 		}
 		sum := sha256.Sum256(data)
 		assets[address] = asset{
-			kind: types[path.Ext(address)], etag: `"` + hex.EncodeToString(sum[:])[:16] + `"`,
-			raw: data, zipped: zip(data, gzip.BestCompression),
+			kind: kind, etag: `"` + hex.EncodeToString(sum[:])[:16] + `"`,
+			raw: data, zipped: zipped,
 		}
 	}
 	return assets, nil
@@ -971,7 +980,7 @@ func (s *site) answerPage(w http.ResponseWriter, r *http.Request) {
 func answerFile(w http.ResponseWriter, r *http.Request, file asset) {
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("ETag", file.etag)
-	if len(file.raw) > 512 {
+	if isTextType(file.kind) && len(file.raw) > 512 {
 		w.Header().Set("Vary", "Accept-Encoding")
 	}
 	if known := r.Header.Get("If-None-Match"); strings.TrimSpace(known) == "*" || strings.Contains(known, file.etag) {
@@ -997,7 +1006,7 @@ func answerJSON(w http.ResponseWriter, r *http.Request, value any) {
 // answer sends data, compressed when that helps and the visitor accepts it. zipped may hold it ready made.
 func answer(w http.ResponseWriter, r *http.Request, status int, kind string, data, zipped []byte) {
 	h := w.Header()
-	if len(data) > 512 {
+	if isTextType(kind) && len(data) > 512 {
 		h.Set("Vary", "Accept-Encoding")
 		if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
 			if zipped == nil {
@@ -1009,7 +1018,11 @@ func answer(w http.ResponseWriter, r *http.Request, status int, kind string, dat
 			}
 		}
 	}
-	h.Set("Content-Type", kind+"; charset=utf-8")
+	if isTextType(kind) {
+		h.Set("Content-Type", kind+"; charset=utf-8")
+	} else {
+		h.Set("Content-Type", kind)
+	}
 	h.Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {

@@ -169,7 +169,7 @@ func TestLookingWithHeadDoesNotOpenACode(t *testing.T) {
 func TestStaticFilesAndHeaders(t *testing.T) {
 	url, _ := startSite(t)
 	for address, kind := range map[string]string{
-		"/": "text/html", "/main.js": "text/javascript", "/probes.js": "text/javascript", "/style.css": "text/css",
+		"/": "text/html", "/main.js": "text/javascript", "/probes.js": "text/javascript", "/style.css": "text/css", "/og.png": "image/png",
 	} {
 		answer, _ := ask(t, "GET", url+address, "", nil)
 		h := answer.Header
@@ -183,6 +183,25 @@ func TestStaticFilesAndHeaders(t *testing.T) {
 			}
 		} else if h.Get("ETag") == "" || !strings.Contains(h.Get("Cache-Control"), "max-age=") {
 			t.Errorf("%s: wrong headers %v", address, h)
+		}
+	}
+
+	// Social preview image is served as raw PNG (no charset, no gzip) and wired into Twitter/OG tags.
+	imgRes, imgBody := ask(t, "GET", url+"/og.png", "", headers{"Accept-Encoding": "gzip"})
+	if imgRes.StatusCode != 200 || imgRes.Header.Get("Content-Type") != "image/png" || imgRes.Header.Get("Content-Encoding") != "" {
+		t.Errorf("og.png: status=%d headers=%v", imgRes.StatusCode, imgRes.Header)
+	}
+	if !strings.HasPrefix(imgBody, "\x89PNG\r\n\x1a\n") {
+		t.Error("og.png is not a valid PNG")
+	}
+	_, page := ask(t, "GET", url+"/", "", nil)
+	for _, want := range []string{
+		`name="twitter:card" content="summary_large_image"`,
+		`name="twitter:image" content="https://infowebcanget.voidall.com/og.png"`,
+		`property="og:image" content="https://infowebcanget.voidall.com/og.png"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page missing social meta tag: %s", want)
 		}
 	}
 }
