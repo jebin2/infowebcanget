@@ -659,8 +659,8 @@ export function collect(extra = {}, networkMeta = {}, net = {}) {
   return result;
 }
 
-// Builds a Floater-safe report guaranteed to fit within server.py validation limits.
-export function floaterReport(extra = {}) {
+// What a one-time page sends to the script that asked for it, kept within the limits of main.go.
+export function reportForScript(extra = {}) {
   const details = collect(extra);
   delete details["Behavior (live)"];
   delete details["Unlocked (with permission)"];

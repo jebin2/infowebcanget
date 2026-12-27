@@ -1,6 +1,6 @@
 // Renders what collect.js and /me reveal progressively, supports live behavior tracking,
-// inline previews, snapshot/JSON diffing, opt-in sandbox probes, and Floater reporting.
-import { clientNetwork, collect, collectSlow, exposureSummary, floaterReport, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
+// inline previews, snapshot/JSON diffing, opt-in sandbox probes, and sending a report to a script.
+import { clientNetwork, collect, collectSlow, exposureSummary, reportForScript, screenNumbers, verifyUaHash, whoAmI } from "/collect.js";
 import { createBehaviorTracker, createPressureTracker, OPT_IN_PROBES, probeMediaDevices, probePermissions, probeWebRTC, runAllOptInProbes, runOptInProbe, withTimeout } from "/probes.js";
 
 const byId = (id) => document.getElementById(id);
@@ -294,15 +294,15 @@ async function askServer() {
   } catch { /* the rest of the page works without it */ }
 }
 
-async function sendToFloater() {
-  byId("status").textContent = "Sending to Floater";
+async function sendReport() {
+  byId("status").textContent = "Sending the report";
   try {
-    const report = floaterReport(extra);
+    const report = reportForScript(extra);
     const answer = await fetch(location.pathname, { method: "POST", body: JSON.stringify(report) });
     if (!answer.ok) throw new Error(answer.status);
-    byId("status").textContent = "Sent to Floater. You can close this page.";
+    byId("status").textContent = "Report sent. You can close this page.";
   } catch {
-    byId("status").textContent = "Could not send to Floater. Run the command again.";
+    byId("status").textContent = "Could not send the report. Ask for a new address and try again.";
   }
 }
 
@@ -541,4 +541,4 @@ await Promise.all([
   askServer(),
 ]);
 show();
-if (oneTime) await sendToFloater();
+if (oneTime) await sendReport();

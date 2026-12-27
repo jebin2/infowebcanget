@@ -78,7 +78,7 @@ func TestSessions(t *testing.T) {
 
 	t.Run("result needs the secret and is read once", func(t *testing.T) {
 		s := fresh()
-		code, secret, _ := s.create("a", wantsReport)
+		code, secret, _ := s.create("a")
 		if _, ok := s.result(code, "wrong"); ok {
 			t.Error("a wrong secret worked")
 		}
@@ -86,7 +86,7 @@ func TestSessions(t *testing.T) {
 			t.Error("a new code should be unopened and empty")
 		}
 		first, second := &report{}, &report{}
-		if _, ok := s.open(code); !ok || !s.report(code, first) {
+		if !s.open(code) || !s.report(code, first) {
 			t.Error("could not open and report")
 		}
 		if s.report(code, second) {
@@ -102,9 +102,9 @@ func TestSessions(t *testing.T) {
 
 	t.Run("expires", func(t *testing.T) {
 		s := fresh()
-		code, secret, _ := s.create("a", wantsReport)
+		code, secret, _ := s.create("a")
 		now = now.Add(keepFor + time.Second)
-		if _, ok := s.open(code); ok {
+		if s.open(code) {
 			t.Error("an old code could be opened")
 		}
 		if _, ok := s.result(code, secret); ok {
@@ -115,24 +115,24 @@ func TestSessions(t *testing.T) {
 	t.Run("limits", func(t *testing.T) {
 		s := fresh()
 		for range maxPerVisitor {
-			if _, _, ok := s.create("a", wantsReport); !ok {
+			if _, _, ok := s.create("a"); !ok {
 				t.Fatal("refused too early")
 			}
 		}
-		if _, _, ok := s.create("a", wantsReport); ok {
+		if _, _, ok := s.create("a"); ok {
 			t.Error("one visitor got too many codes")
 		}
-		if _, _, ok := s.create("b", wantsReport); !ok {
+		if _, _, ok := s.create("b"); !ok {
 			t.Error("another visitor was refused")
 		}
 		now = now.Add(keepFor + time.Second)
-		if _, _, ok := s.create("a", wantsReport); !ok {
+		if _, _, ok := s.create("a"); !ok {
 			t.Error("old codes still count")
 		}
 		for i := range maxSessions {
-			s.create(fmt.Sprint("many", i), wantsReport)
+			s.create(fmt.Sprint("many", i))
 		}
-		if _, _, ok := s.create("c", wantsReport); ok || len(s.live) != maxSessions {
+		if _, _, ok := s.create("c"); ok || len(s.live) != maxSessions {
 			t.Errorf("%d codes at once", len(s.live))
 		}
 	})
@@ -163,143 +163,6 @@ func TestLookingWithHeadDoesNotOpenACode(t *testing.T) {
 	ask(t, "HEAD", url+"/"+code, "", nil)
 	if _, body := ask(t, "GET", url+"/result/"+code, "", headers{"X-Secret": secret}); body != `{"opened":false,"report":null}` {
 		t.Error(body)
-	}
-}
-
-func TestPicture(t *testing.T) {
-	url, _ := startSite(t)
-	jpeg := "\xff\xd8\xff" + strings.Repeat("x", 100000)
-	var made struct{ Code, Secret string }
-	ready := func() string {
-		_, body := ask(t, "POST", url+"/new/picture", "", nil)
-		if err := json.Unmarshal([]byte(body), &made); err != nil {
-			t.Fatal(err)
-		}
-		return url + "/" + made.Code
-	}
-	send := func(address, body string) int {
-		answer, _ := ask(t, "POST", address, body, nil)
-		return answer.StatusCode
-	}
-	address := ready()
-	if answer, page := ask(t, "GET", address, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/picture.js?v=") {
-		t.Error("the one-time address does not show the picture page")
-	}
-	for name, bad := range map[string]string{"text": "hello", "html": "<html>", "too big": "\xff\xd8\xff" + strings.Repeat("x", maxPicture)} {
-		if got := send(address, bad); got != 400 {
-			t.Errorf("%s: got %d", name, got)
-		}
-	}
-	if got := send(address, jpeg); got != 200 {
-		t.Fatalf("a good picture: got %d", got)
-	}
-	if got := send(address, jpeg); got != 404 {
-		t.Errorf("a second picture: got %d", got)
-	}
-	result := url + "/result/" + made.Code
-	if answer, _ := ask(t, "GET", result, "", headers{"X-Secret": "wrong"}); answer.StatusCode != 404 {
-		t.Error("a wrong secret worked")
-	}
-	_, body := ask(t, "GET", result+"?wait=5", "", headers{"X-Secret": made.Secret})
-	var got struct{ Picture []byte }
-	if err := json.Unmarshal([]byte(body), &got); err != nil || string(got.Picture) != jpeg {
-		t.Error("the picture did not come back as it was sent")
-	}
-	if answer, _ := ask(t, "GET", result, "", headers{"X-Secret": made.Secret}); answer.StatusCode != 404 {
-		t.Error("the picture could be read twice")
-	}
-	// Other addresses keep their small limit.
-	report, _ := newCode(t, url)
-	if got := send(url+"/"+report, jpeg); got != 400 {
-		t.Errorf("a picture sent as a report: got %d", got)
-	}
-}
-
-func TestPicturesDoNotFillTheMemory(t *testing.T) {
-	s := newSessions(time.Now)
-	for i := range maxPictures + 1 {
-		code, _, _ := s.create(fmt.Sprint(i), wantsPicture)
-		if taken := s.picture(code, []byte("x")); taken != (i < maxPictures) {
-			t.Errorf("picture %d: taken is %v", i, taken)
-		}
-	}
-}
-
-func TestKeys(t *testing.T) {
-	url, _ := startSite(t)
-	_, body := ask(t, "POST", url+"/new/keys", "", nil)
-	var made struct{ Code, Secret string }
-	if err := json.Unmarshal([]byte(body), &made); err != nil {
-		t.Fatal(err)
-	}
-	address := url + "/" + made.Code
-	if answer, page := ask(t, "GET", address, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/keys.js?v=") {
-		t.Error("the one-time address does not show the keyboard test")
-	}
-	for _, bad := range []string{"", "null", "5", "{}"} {
-		if answer, _ := ask(t, "POST", address, bad, nil); answer.StatusCode != 400 {
-			t.Errorf("%q: got %d", bad, answer.StatusCode)
-		}
-	}
-	for i := range maxEvents + 1 {
-		want := 200
-		if i == maxEvents {
-			want = 404
-		}
-		if answer, _ := ask(t, "POST", address, `"key\u001b Tab"`, nil); answer.StatusCode != want {
-			t.Fatalf("event %d: got %d", i, answer.StatusCode)
-		}
-		if i == 1 {
-			_, body := ask(t, "GET", url+"/result/"+made.Code+"?wait=5&after=1", "", headers{"X-Secret": made.Secret})
-			if want := `{"opened":true,"report":null,"events":["key Tab","key Tab"]}`; body != want {
-				t.Errorf("got %s", body)
-			}
-		}
-	}
-}
-
-func TestTaps(t *testing.T) {
-	url, _ := startSite(t)
-	_, body := ask(t, "POST", url+"/new/taps", "", nil)
-	var made struct{ Code, Secret string }
-	if err := json.Unmarshal([]byte(body), &made); err != nil {
-		t.Fatal(err)
-	}
-	result := func() string {
-		_, body := ask(t, "GET", url+"/result/"+made.Code, "", headers{"X-Secret": made.Secret})
-		return body
-	}
-	if answer, page := ask(t, "GET", url+"/"+made.Code, "", nil); answer.StatusCode != 200 || !strings.Contains(page, "/taps.js?v=") ||
-		answer.Header.Get("Cache-Control") != "no-store" {
-		t.Error("the one-time address does not show the pointer test")
-	}
-	if got := result(); got != `{"opened":true,"report":null}` {
-		t.Error(got)
-	}
-	tap := `{"x":10.5,"y":%d,"pageWidth":375,"pageHeight":549,"width":375,"height":667}`
-	for i := range maxTaps + 1 {
-		want := 200
-		if i == maxTaps {
-			want = 404
-		}
-		if answer, _ := ask(t, "POST", url+"/"+made.Code, fmt.Sprintf(tap, i), nil); answer.StatusCode != want {
-			t.Fatalf("tap %d: got %d", i, answer.StatusCode)
-		}
-		if i == 1 {
-			want := `{"opened":true,"report":null,"taps":[` + fmt.Sprintf(tap, 0) + "," + fmt.Sprintf(tap, 1) + `]}`
-			if first, second := result(), result(); first != want || second != want {
-				t.Errorf("got %s, then %s", first, second)
-			}
-		}
-	}
-	for _, bad := range []string{"", "{}", goodReport, `{"x":-1,"y":1,"pageWidth":1,"pageHeight":1,"width":1,"height":1}`} {
-		if answer, _ := ask(t, "POST", url+"/"+made.Code, bad, nil); answer.StatusCode != 400 {
-			t.Errorf("%.40q: got %d", bad, answer.StatusCode)
-		}
-	}
-	code, _ := newCode(t, url)
-	if answer, _ := ask(t, "POST", url+"/"+code, fmt.Sprintf(tap, 1), nil); answer.StatusCode != 400 {
-		t.Error("a report page took a tap")
 	}
 }
 
@@ -462,7 +325,7 @@ func TestNoscriptAndPing(t *testing.T) {
 func TestUnknownAddresses(t *testing.T) {
 	url, _ := startSite(t)
 	for _, address := range []string{"/abcdef", "/result/abcdef", "/result/", "/favicon.ico", "/../etc/passwd",
-		"/main.go", "/static/main.js", "/index.html", "/taps.html", "//", "/me/"} {
+		"/main.go", "/static/main.js", "/index.html", "/taps.js", "/picture.js", "/keys.js", "//", "/me/"} {
 		if answer, _ := ask(t, "GET", url+address, "", nil); answer.StatusCode != 404 {
 			t.Errorf("%s: got %d", address, answer.StatusCode)
 		}
@@ -665,30 +528,6 @@ func TestLongPollResult(t *testing.T) {
 	if res.StatusCode != 404 || time.Since(start) > 500*time.Millisecond {
 		t.Errorf("bad secret should return 404 immediately, got %d in %v", res.StatusCode, time.Since(start))
 	}
-
-	// Tap long-poll with ?wait=5&after=1 wakes when the 2nd tap lands.
-	_, madeRaw := ask(t, "POST", url+"/new/taps", "", nil)
-	var made struct{ Code, Secret string }
-	json.Unmarshal([]byte(madeRaw), &made)
-	tap1 := `{"x":10,"y":20,"pageWidth":400,"pageHeight":800,"width":400,"height":800,"scale":3,"pointerType":"touch","pressure":0.5,"contactWidth":12,"contactHeight":12,"t":15}`
-	tap2 := `{"x":30,"y":40,"pageWidth":400,"pageHeight":800,"width":400,"height":800,"pointerType":"mouse","t":120}`
-	ask(t, "POST", url+"/"+made.Code, tap1, nil)
-	go func() {
-		time.Sleep(40 * time.Millisecond)
-		ask(t, "POST", url+"/"+made.Code, tap2, nil)
-	}()
-	start = time.Now()
-	res, body = ask(t, "GET", url+"/result/"+made.Code+"?wait=5&after=1", "", headers{"X-Secret": made.Secret})
-	if res.StatusCode != 200 || !strings.Contains(body, `"pointerType":"mouse"`) || !strings.Contains(body, `"scale":3`) {
-		t.Fatalf("unexpected tap long-poll: %d %s", res.StatusCode, body)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Errorf("tap long-poll took too long: %v", time.Since(start))
-	}
-	// Out-of-range optional tap field is rejected.
-	if bad, _ := ask(t, "POST", url+"/"+made.Code, `{"x":1,"y":1,"pageWidth":1,"pageHeight":1,"width":1,"height":1,"scale":-2}`, nil); bad.StatusCode != 400 {
-		t.Errorf("bad optional scale: got %d", bad.StatusCode)
-	}
 }
 
 func TestReverseDNSPTR(t *testing.T) {
@@ -797,7 +636,7 @@ func TestSessionSweeper(t *testing.T) {
 		defer mu.Unlock()
 		return now
 	})
-	s.create("a", wantsReport)
+	s.create("a")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
