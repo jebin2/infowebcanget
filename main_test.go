@@ -701,7 +701,7 @@ func TestReverseDNSPTR(t *testing.T) {
 	}
 	// Private and documentation IPs must never trigger DNS lookups.
 	for _, skip := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "203.0.113.7", "2001:db8::1"} {
-		if got := cache.get(context.Background(), skip); got != "" {
+		if got := cache.get(skip); got != "" {
 			t.Errorf("%s: got %q", skip, got)
 		}
 	}
@@ -709,10 +709,10 @@ func TestReverseDNSPTR(t *testing.T) {
 		t.Fatalf("expected 0 lookups for private/doc IPs, got %d", calls.Load())
 	}
 	// Public IP is looked up once, stripped of trailing dot, and cached.
-	if got := cache.get(context.Background(), "8.8.8.8"); got != "dns.google" {
+	if got := cache.get("8.8.8.8"); got != "dns.google" {
 		t.Fatalf("got %q", got)
 	}
-	if got := cache.get(context.Background(), "8.8.8.8"); got != "dns.google" || calls.Load() != 1 {
+	if got := cache.get("8.8.8.8"); got != "dns.google" || calls.Load() != 1 {
 		t.Fatalf("cache miss: got %q calls=%d", got, calls.Load())
 	}
 	// Addresses are forgotten after ten minutes, and not before.
@@ -723,6 +723,69 @@ func TestReverseDNSPTR(t *testing.T) {
 	now = now.Add(time.Minute)
 	if cache.sweep(); len(cache.items) != 0 {
 		t.Error("an old address stayed in memory")
+	}
+}
+
+func TestReverseDNSFailuresAreForgottenSoon(t *testing.T) {
+	now := time.Now()
+	cache := newPTRCache(func() time.Time { return now })
+	for _, c := range []struct {
+		err   error
+		after time.Duration
+		want  string
+	}{
+		{context.DeadlineExceeded, 11 * time.Second, "dns.google"}, // a slow name server is asked again
+		{&net.DNSError{IsNotFound: true}, 11 * time.Second, ""},    // an address without a name is not
+		{&net.DNSError{IsNotFound: true}, 11 * time.Minute, "dns.google"},
+	} {
+		clear(cache.items)
+		cache.lookup = func(context.Context, string) ([]string, error) { return nil, c.err }
+		cache.get("8.8.8.8")
+		cache.lookup = func(context.Context, string) ([]string, error) { return []string{"dns.google."}, nil }
+		now = now.Add(c.after)
+		if got := cache.get("8.8.8.8"); got != c.want {
+			t.Errorf("%v later, after %v: got %q, want %q", c.after, c.err, got, c.want)
+		}
+	}
+}
+
+func TestPageDoesNotWaitForReverseDNS(t *testing.T) {
+	url, s := startSite(t)
+	release, asked := make(chan struct{}), make(chan struct{}, 9)
+	s.ptr.lookup = func(context.Context, string) ([]string, error) {
+		asked <- struct{}{}
+		<-release
+		return []string{"dns.google."}, nil
+	}
+	from := headers{"CF-Connecting-IP": "8.8.8.8"}
+	if _, page := ask(t, "GET", url+"/", "", from); strings.Contains(page, "dns.google") {
+		t.Error("the name cannot be known yet")
+	} // it would hang here if the page waited
+	<-asked
+	close(release)
+	if _, me := ask(t, "GET", url+"/me", "", from); !strings.Contains(me, "dns.google") {
+		t.Error("/me has no name")
+	}
+	if _, page := ask(t, "GET", url+"/", "", from); !strings.Contains(page, "dns.google") {
+		t.Error("the page does not show a name that is known")
+	}
+}
+
+func TestOneHomeCannotTakeAllCodes(t *testing.T) {
+	url, _ := startSite(t)
+	made := func(address string) bool {
+		answer, _ := ask(t, "POST", url+"/new", "", headers{"CF-Connecting-IP": address})
+		return answer.StatusCode == http.StatusOK
+	}
+	for i := range maxPerVisitor + 1 {
+		if got, want := made(fmt.Sprintf("2a00:1:2:3::%x", i+1)), i < maxPerVisitor; got != want {
+			t.Fatalf("code %d from one home: %v, want %v", i+1, got, want)
+		}
+	}
+	for _, other := range []string{"2a00:1:2:4::1", "8.8.8.8", "8.8.4.4"} {
+		if !made(other) {
+			t.Errorf("%s got no code", other)
+		}
 	}
 }
 

@@ -325,6 +325,14 @@ func newSessions(clock func() time.Time) *sessions {
 	return &sessions{clock: clock, live: map[string]*session{}}
 }
 
+// household is who shares the limit on codes. One home gets a whole /64 of IPv6 addresses, so they count as one.
+func household(address string) string {
+	if prefix := ipv6Prefix64(address); prefix != "" {
+		return prefix
+	}
+	return address
+}
+
 // create returns a new code and secret, or false when there are too many.
 func (s *sessions) create(visitor string, what kind) (code, secret string, ok bool) {
 	s.lock.Lock()
@@ -661,24 +669,38 @@ func (p *ptrCache) forgetOld() {
 	maps.DeleteFunc(p.items, func(_ string, e ptrEntry) bool { return !now.Before(e.expires) })
 }
 
-func (p *ptrCache) get(ctx context.Context, ip string) string {
+// known returns the name if it was looked up before, without waiting.
+func (p *ptrCache) known(ip string) (host string, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.items[ip]
+	if !ok || !p.clock().Before(entry.expires) {
+		return "", false
+	}
+	return entry.host, true
+}
+
+// get looks the name up when it is not known yet. It takes at most 200 ms.
+func (p *ptrCache) get(ip string) string {
 	if p == nil || !isPublicIP(ip) {
 		return ""
 	}
-	now := p.clock()
-	p.mu.Lock()
-	if entry, ok := p.items[ip]; ok && now.Before(entry.expires) {
-		p.mu.Unlock()
-		return entry.host
+	if host, ok := p.known(ip); ok {
+		return host
 	}
-	p.mu.Unlock()
-
-	lookupCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	now := p.clock()
+	// Not tied to the visitor's request: one who leaves early must not leave an empty name behind.
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	names, err := p.lookup(lookupCtx, ip)
 	host := ""
 	if err == nil && len(names) > 0 {
 		host = cleanText(strings.TrimSuffix(names[0], "."), 120)
+	}
+	keep := 10 * time.Minute
+	var failed *net.DNSError
+	if err != nil && !(errors.As(err, &failed) && failed.IsNotFound) {
+		keep = 10 * time.Second // the name server was slow or away, which says nothing about the address
 	}
 
 	p.mu.Lock()
@@ -691,7 +713,7 @@ func (p *ptrCache) get(ctx context.Context, ip string) string {
 		}
 		delete(p.items, k)
 	}
-	p.items[ip] = ptrEntry{host: host, expires: now.Add(10 * time.Minute)}
+	p.items[ip] = ptrEntry{host: host, expires: now.Add(keep)}
 	p.mu.Unlock()
 	return host
 }
@@ -800,7 +822,7 @@ func describeProtocol(r *http.Request) string {
 }
 
 // visitorDetails holds only what the visitor's own request says. Cloudflare adds location and data centre.
-func (s *site) visitorDetails(r *http.Request) rows {
+func (s *site) visitorDetails(r *http.Request, ptrHost string) rows {
 	header := func(name string, longest int) string { return cleanText(r.Header.Get(name), longest) }
 
 	ip := cleanText(visitor(r), 120)
@@ -840,7 +862,6 @@ func (s *site) visitorDetails(r *http.Request) rows {
 		}
 	}
 
-	ptrHost := s.ptr.get(r.Context(), ip)
 	found := rows{}
 	for _, one := range (rows{
 		{"Your address", ip},
@@ -874,7 +895,7 @@ func (s *site) visitorDetails(r *http.Request) rows {
 }
 
 func (s *site) visitorLines(r *http.Request) string {
-	all := s.visitorDetails(r)
+	all := s.visitorDetails(r, s.ptr.get(visitor(r)))
 	if agent := cleanText(r.UserAgent(), 300); agent != "" {
 		all = append(all, row{"Browser or tool", agent})
 	}
@@ -892,7 +913,12 @@ func (s *site) visitorLines(r *http.Request) string {
 
 // noscriptBlock shows what is visible even with JavaScript off.
 func (s *site) noscriptBlock(r *http.Request) string {
-	all := s.visitorDetails(r)
+	// The page must not wait for a name server. The name is ready when the page asks for /me, or on the next visit.
+	ptrHost, ok := s.ptr.known(visitor(r))
+	if !ok {
+		go s.ptr.get(visitor(r))
+	}
+	all := s.visitorDetails(r, ptrHost)
 	if agent := cleanText(r.UserAgent(), 300); agent != "" {
 		all = append(all, row{"User-Agent (HTTP)", agent})
 	}
@@ -1019,7 +1045,7 @@ func (s *site) get(w http.ResponseWriter, r *http.Request) {
 			sum := sha256.Sum256([]byte(agent))
 			w.Header().Set("X-UA-Hash", hex.EncodeToString(sum[:])[:16])
 		}
-		answerJSON(w, r, s.visitorDetails(r))
+		answerJSON(w, r, s.visitorDetails(r, s.ptr.get(visitor(r))))
 		return
 	case "/myinfo":
 		answerText(w, r, http.StatusOK, s.visitorLines(r))
@@ -1082,7 +1108,7 @@ func (s *site) post(w http.ResponseWriter, r *http.Request) {
 		case "/new/keys":
 			what = wantsKeys
 		}
-		code, secret, ok := s.sessions.create(visitor(r), what)
+		code, secret, ok := s.sessions.create(household(visitor(r)), what)
 		if !ok {
 			answerText(w, r, http.StatusTooManyRequests, "too many")
 			return
