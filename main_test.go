@@ -197,8 +197,8 @@ func TestStaticFilesAndHeaders(t *testing.T) {
 	_, page := ask(t, "GET", url+"/", "", nil)
 	for _, want := range []string{
 		`name="twitter:card" content="summary_large_image"`,
-		`name="twitter:image" content="https://infowebcanget.voidall.com/og.png"`,
-		`property="og:image" content="https://infowebcanget.voidall.com/og.png"`,
+		`name="twitter:image" content="https://infowebcanget.jebin.dev/og.png"`,
+		`property="og:image" content="https://infowebcanget.jebin.dev/og.png"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page missing social meta tag: %s", want)

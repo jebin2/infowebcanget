@@ -2,7 +2,7 @@
 
 See what any website can learn about your device, browser, and connection — without asking you.
 
-**Live site:** [infowebcanget.voidall.com](https://infowebcanget.voidall.com)
+**Live site:** [infowebcanget.jebin.dev](https://infowebcanget.jebin.dev)
 
 ## What it shows
 
@@ -17,7 +17,7 @@ See what any website can learn about your device, browser, and connection — wi
 
 ### In a browser
 
-Open [infowebcanget.voidall.com](https://infowebcanget.voidall.com):
+Open [infowebcanget.jebin.dev](https://infowebcanget.jebin.dev):
 
 - Press `/` to filter signals
 - Use **Copy text**, **Copy JSON**, or **Download JSON** to export everything
@@ -28,13 +28,13 @@ Open [infowebcanget.voidall.com](https://infowebcanget.voidall.com):
 
 ```bash
 # Readable summary of what the server sees
-curl https://infowebcanget.voidall.com/myinfo
+curl https://infowebcanget.jebin.dev/myinfo
 
 # Same data as JSON
-curl https://infowebcanget.voidall.com/me
+curl https://infowebcanget.jebin.dev/me
 
 # Bare IP address (useful in scripts)
-curl https://infowebcanget.voidall.com/ip
+curl https://infowebcanget.jebin.dev/ip
 ```
 
 ### Inspect another device from a script
@@ -43,13 +43,13 @@ Generate a one-time link, open it on a phone or other device, and read back the 
 
 ```bash
 # 1. Request a one-time code and secret
-curl -s -X POST https://infowebcanget.voidall.com/new
+curl -s -X POST https://infowebcanget.jebin.dev/new
 # {"code":"abcdef","secret":"..."}
 
-# 2. Open https://infowebcanget.voidall.com/abcdef on the target device
+# 2. Open https://infowebcanget.jebin.dev/abcdef on the target device
 
 # 3. Wait up to 60s for the report (deleted as soon as it is read)
-curl -s -H "X-Secret: <secret>" "https://infowebcanget.voidall.com/result/abcdef?wait=30"
+curl -s -H "X-Secret: <secret>" "https://infowebcanget.jebin.dev/result/abcdef?wait=30"
 ```
 
 > **Note:** One-time sessions stay in memory for at most 5 minutes and are deleted immediately once read (limited to 20 active codes per IP / IPv6 `/64`). Never open a one-time link sent by someone you don't trust — whoever created it receives the report.

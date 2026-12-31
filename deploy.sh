@@ -5,7 +5,7 @@ APP_NAME="infowebcanget"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFERRED_PORT=7864
 PORT_REQUESTED="${PORT:-}"
-DOMAIN="${DOMAIN:-infowebcanget.voidall.com}"
+DOMAIN="${DOMAIN:-infowebcanget.jebin.dev}"
 PROGRAM="$APP_DIR/$APP_NAME"
 
 # ── Colors ────────────────────────────────────────────────────────────────────
@@ -231,6 +231,12 @@ PYEOF
 }
 
 ensure_dns_route() {
+  # The tunnel's login on the server is for voidall.com only. For another domain cloudflared
+  # would make a wrong record there, such as paper.jebin.dev.voidall.com.
+  case "$1" in
+    *.voidall.com) ;;
+    *) info "DNS for $1 is made by hand in Cloudflare"; return 0 ;;
+  esac
   local domain="$1" config="$2" tunnel
   tunnel=$(grep -E '^tunnel:' "$config" 2>/dev/null | awk '{print $2}' | tr -d '"' || true)
   [ -z "$tunnel" ] && tunnel="${domain%%.*}"

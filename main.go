@@ -1,4 +1,4 @@
-// infowebcanget.voidall.com: shows visitors what their browser reveals about their device.
+// infowebcanget.jebin.dev: shows visitors what their browser reveals about their device.
 //
 //	GET  /                -> the page (with server-rendered <noscript> telemetry)
 //	GET  /me              -> what only the server can see: address, country, headers, protocol
